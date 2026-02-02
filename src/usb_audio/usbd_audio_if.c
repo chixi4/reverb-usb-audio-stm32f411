@@ -29,6 +29,7 @@ static volatile uint32_t ring_r = 0;
 static int16_t last_sample = 0;
 static volatile uint8_t s_i2s_started = 0;
 static volatile uint8_t s_playing = 0;
+static volatile uint8_t s_muted = 0;
 
 volatile uint32_t g_underruns = 0;
 volatile uint32_t g_overruns = 0;
@@ -289,6 +290,9 @@ static void FillI2sBuffer(int16_t *dst, uint32_t halfwords) {
     }
 
     int16_t s = resampler_next(&r, w, &level_u);
+    if (s_muted) {
+      s = 0;
+    }
     if (level_u < g_dbg_level_min) g_dbg_level_min = level_u;
     dst[i * 2U + 0U] = s;
     dst[i * 2U + 1U] = s;
@@ -353,6 +357,7 @@ static int8_t AUDIO_Init(uint32_t AudioFreq, uint32_t Volume, uint32_t options) 
   g_dbg_event_flags = 0;
   g_dbg_break_reason = 0;
   g_dbg_rs_step_ppm = 0;
+  s_muted = 0;
 
   MX_I2S2_Init(AudioFreq);
   return 0;
@@ -377,7 +382,7 @@ static int8_t AUDIO_VolumeCtl(uint8_t vol) {
 }
 
 static int8_t AUDIO_MuteCtl(uint8_t cmd) {
-  (void)cmd;
+  s_muted = (cmd != 0U) ? 1U : 0U;
   return 0;
 }
 
