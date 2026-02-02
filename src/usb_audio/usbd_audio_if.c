@@ -4,22 +4,21 @@
 
 #include <string.h>
 
-// MAX98357 is a mono I2S DAC/amp.
-// We downmix USB stereo -> mono and then duplicate to L/R for I2S.
 #define USB_CHANNELS 2U
-#define BYTES_PER_SAMPLE 2U // 16-bit PCM
+#define BYTES_PER_SAMPLE 2U
 
 #define USB_PACKET_BYTES ((USBD_AUDIO_FREQ * USB_CHANNELS * BYTES_PER_SAMPLE) / 1000U)
 
-// I2S DMA buffer: 8ms total (two halves of 4ms)
-#define I2S_HALF_MS 4U
+#define I2S_HALF_MS 16U
 #define I2S_HALFWORDS_PER_MS ((USBD_AUDIO_FREQ / 1000U) * 2U)
 #define I2S_DMA_HALFWORDS_TOTAL (I2S_HALFWORDS_PER_MS * I2S_HALF_MS * 2U)
 #define I2S_DMA_HALFWORDS_HALF (I2S_DMA_HALFWORDS_TOTAL / 2U)
 
-// Ring buffer (mono samples): 400ms absorbs jitter and drift while resampler tracks host rate.
 #define RING_MS 400U
 #define RING_SAMPLES ((USBD_AUDIO_FREQ / 1000U) * RING_MS)
+
+#define RS_ERR_I_MAX 5000000
+#define RS_PPM_MAX 50000
 
 static I2S_HandleTypeDef hi2s2;
 
@@ -28,10 +27,20 @@ static int16_t ring_buf[RING_SAMPLES];
 static volatile uint32_t ring_w = 0;
 static volatile uint32_t ring_r = 0;
 static int16_t last_sample = 0;
+static volatile uint8_t s_i2s_started = 0;
+static volatile uint8_t s_playing = 0;
 
-static volatile uint32_t g_packets = 0;
-static volatile uint32_t g_underruns = 0;
-static volatile uint32_t g_overruns = 0;
+volatile uint32_t g_underruns = 0;
+volatile uint32_t g_overruns = 0;
+volatile int32_t g_dbg_rs_step_ppm = 0;
+volatile int32_t g_dbg_rs_err = 0;
+volatile int32_t g_dbg_rs_err_i = 0;
+volatile uint32_t g_dbg_level_min = 0xFFFFFFFF;
+volatile uint32_t g_dbg_level_max = 0;
+volatile uint32_t g_dbg_fill_calls = 0;
+volatile uint32_t g_dbg_usb_packets = 0;
+volatile uint32_t g_dbg_event_flags = 0;
+volatile uint32_t g_dbg_break_reason = 0;
 
 volatile uint32_t g_usb_audio_last_packet_ms = 0;
 volatile uint32_t g_usb_audio_last_signal_ms = 0;
@@ -43,34 +52,31 @@ static uint32_t s_fb_filt_10_14 = 0;
 static uint32_t s_fb_acc_frames = 0;
 static uint32_t s_fb_acc_count = 0;
 
+static uint32_t s_rs_phase_q16 = 0;
+static int32_t s_rs_step_q16 = 65536;
+static int32_t s_rs_err_i = 0;
+
 static uint32_t ring_level(void);
+static uint32_t ring_level_from(uint32_t w, uint32_t r);
+static void DebugBreakOnce(uint32_t reason);
 
 void USBD_AUDIOIF_GetFeedback(uint8_t out3[3]) {
   if (!out3) {
     return;
   }
 
-  // Base feedback: samples per 1ms frame in 10.14 fixed point.
-  // (USBD_AUDIO_FREQ Hz -> USBD_AUDIO_FREQ/1000 samples per frame).
   const uint32_t base = (uint32_t)(((uint64_t)USBD_AUDIO_FREQ << 14) / 1000ULL);
-
-  // Robust explicit feedback:
-  // Measure the actual I2S TX rate by sampling the DMA NDTR (remaining transfers) at each SOF.
-  // This avoids drift and doesn't rely on ring-buffer PI heuristics.
   uint32_t fb = base;
 
   if (s_fb_filt_10_14 == 0U) {
     s_fb_filt_10_14 = base;
   }
 
-  // This function is called from the USB SOF callback (1kHz). Use that as our timebase
-  // (dt = 1ms per call) to avoid SysTick drift/jitter.
   const HAL_I2S_StateTypeDef st = HAL_I2S_GetState(&hi2s2);
   if ((st == HAL_I2S_STATE_BUSY_TX) || (st == HAL_I2S_STATE_BUSY_TX_RX)) {
     if ((hi2s2.hdmatx != NULL) && (hi2s2.hdmatx->Instance != NULL)) {
       uint32_t ndtr = hi2s2.hdmatx->Instance->NDTR;
 
-      // First sample just seeds the state.
       if (s_fb_last_ndtr == 0U) {
         s_fb_last_ndtr = ndtr;
         s_fb_acc_frames = 0U;
@@ -84,10 +90,7 @@ void USBD_AUDIOIF_GetFeedback(uint8_t out3[3]) {
         }
         s_fb_last_ndtr = ndtr;
 
-        // Convert halfwords to stereo frames (2 halfwords per frame).
         uint32_t sent_frames = sent_hw / 2U;
-
-        // Accumulate over 8 SOFs to get fractional feedback even at 48kHz (48 exact frames/ms).
         s_fb_acc_frames += sent_frames;
         s_fb_acc_count++;
 
@@ -96,7 +99,6 @@ void USBD_AUDIOIF_GetFeedback(uint8_t out3[3]) {
           s_fb_acc_frames = 0U;
           s_fb_acc_count = 0U;
 
-          // Clamp measurement to sane range (~48kHz +/- ~1kHz).
           int32_t min = (int32_t)base - 16384;
           int32_t max = (int32_t)base + 16384;
           int32_t m = (int32_t)measured;
@@ -104,7 +106,6 @@ void USBD_AUDIOIF_GetFeedback(uint8_t out3[3]) {
           if (m > max) m = max;
           measured = (uint32_t)m;
 
-          // IIR smoothing (tau ~ 32ms, because measurement updates every 8ms).
           s_fb_filt_10_14 += (measured - s_fb_filt_10_14) / 4U;
         }
 
@@ -125,93 +126,95 @@ void USBD_AUDIOIF_GetFeedback(uint8_t out3[3]) {
 }
 
 static void ring_write(const int16_t *src, uint32_t n) {
-  // Lock-free: USB ISR is the sole producer (only writes ring_w).
-  // DMA ISR is the sole consumer (only writes ring_r).
-  // 32-bit aligned volatile reads are atomic on Cortex-M.
-  uint32_t w = ring_w;
-  const uint32_t r = ring_r;  // snapshot once
+  if (!src || (n == 0U)) {
+    return;
+  }
 
+  uint32_t w = ring_w;
   for (uint32_t i = 0; i < n; i++) {
     uint32_t next_w = w + 1U;
     if (next_w >= RING_SAMPLES) {
       next_w = 0U;
     }
 
-    if (next_w == r) {
+    if (next_w == ring_r) {
       g_overruns++;
-      break;  // full – drop remainder
+      g_dbg_event_flags |= (1U << 1);
+      DebugBreakOnce(2U);
+      break;
     }
 
     ring_buf[w] = src[i];
     w = next_w;
   }
 
-  // Single atomic store makes all written samples visible to consumer.
+  __DMB();
   ring_w = w;
-
   g_usb_audio_ring_level_hw = ring_level();
 }
 
 static uint32_t ring_level(void) {
-  // Lock-free: both volatile reads are individually atomic on Cortex-M.
   uint32_t w = ring_w;
   uint32_t r = ring_r;
+  return ring_level_from(w, r);
+}
 
+static uint32_t ring_level_from(uint32_t w, uint32_t r) {
   if (w >= r) {
     return w - r;
   }
   return (RING_SAMPLES - r) + w;
 }
 
-static uint32_t ring_read(int16_t *dst, uint32_t n) {
-  // Lock-free: sole consumer, only modifies ring_r.
-  uint32_t r = ring_r;
-  const uint32_t w = ring_w;  // snapshot once
-
-  uint32_t got = 0;
-  while ((got < n) && (r != w)) {
-    dst[got++] = ring_buf[r];
-    r++;
-    if (r >= RING_SAMPLES) {
-      r = 0U;
-    }
+static void DebugBreakOnce(uint32_t reason) {
+  static volatile uint8_t s_broken = 0;
+  if (s_broken) {
+    return;
   }
-
-  ring_r = r;  // single atomic store
-  g_usb_audio_ring_level_hw = ring_level();
-  return got;
+  if ((CoreDebug->DHCSR & CoreDebug_DHCSR_C_DEBUGEN_Msk) == 0U) {
+    return;
+  }
+  s_broken = 1;
+  g_dbg_break_reason = reason;
+  __DMB();
+  __BKPT(0);
 }
-
-// Simple adaptive resampler:
-// - USB packet timing is not phase-locked to I2S clock, so buffer will drift.
-// - We adjust the read rate slightly (ppm-level) and use linear interpolation to avoid crackles.
-static uint32_t s_rs_phase_q16 = 0;      // 0..65535
-static int32_t s_rs_step_q16 = 65536;    // samples per output sample in Q16.16
-static int32_t s_rs_err_i = 0;
 
 static int16_t resampler_next(uint32_t *r, uint32_t w, uint32_t *level) {
   if (!r || !level) {
     return last_sample;
   }
   if (*level < 2U) {
-    return last_sample;
+    if (s_playing) {
+      g_underruns++;
+      g_dbg_event_flags |= (1U << 0);
+      DebugBreakOnce(1U);
+    }
+    int16_t faded = last_sample / 2;
+    last_sample = faded;
+    return faded;
   }
 
-  // Lock-free: r is a local copy maintained by FillI2sBuffer (sole consumer).
-  // w is a snapshot taken once at the start of FillI2sBuffer.
-  // No critical section needed.
   uint32_t r0 = *r;
   uint32_t r1 = r0 + 1U;
   if (r1 >= RING_SAMPLES) r1 = 0U;
   if (r0 == w || r1 == w) {
-    return last_sample;
+    if (s_playing) {
+      g_underruns++;
+      g_dbg_event_flags |= (1U << 0);
+      DebugBreakOnce(1U);
+    }
+    int16_t faded = last_sample / 2;
+    last_sample = faded;
+    return faded;
   }
 
+  __DMB();
   int16_t s0 = ring_buf[r0];
   int16_t s1 = ring_buf[r1];
 
   int32_t diff = (int32_t)s1 - (int32_t)s0;
-  int32_t out = (int32_t)s0 + (int32_t)((diff * (int32_t)s_rs_phase_q16) >> 16);
+  int32_t out = (int32_t)s0 + (int32_t)(((int64_t)diff * (int64_t)(uint32_t)s_rs_phase_q16) >> 16);
 
   uint32_t phase = s_rs_phase_q16 + (uint32_t)s_rs_step_q16;
   uint32_t adv = phase >> 16;
@@ -234,43 +237,70 @@ static int16_t resampler_next(uint32_t *r, uint32_t w, uint32_t *level) {
 }
 
 static void FillI2sBuffer(int16_t *dst, uint32_t halfwords) {
-  // Lock-free snapshot of write pointer (producer only advances ring_w).
-  uint32_t w = ring_w;
-  uint32_t r = ring_r;
+  g_dbg_fill_calls++;
 
-  uint32_t level_u;
-  if (w >= r) {
-    level_u = w - r;
-  } else {
-    level_u = (RING_SAMPLES - r) + w;
+  uint32_t r = ring_r;
+  uint32_t w = ring_w;
+  __DMB();
+
+  uint32_t level_u = ring_level_from(w, r);
+
+  if (level_u < g_dbg_level_min) g_dbg_level_min = level_u;
+  if (level_u > g_dbg_level_max) g_dbg_level_max = level_u;
+
+  uint32_t now = HAL_GetTick();
+  uint32_t last_pkt = g_usb_audio_last_packet_ms;
+  if ((last_pkt == 0U) || ((now - last_pkt) > 50U)) {
+    s_playing = 0;
   }
 
   const int32_t target = (int32_t)(RING_SAMPLES / 2U);
   int32_t err = (int32_t)level_u - target;
 
-  // PI controller in ppm.
   s_rs_err_i += err;
-  if (s_rs_err_i > 200000) s_rs_err_i = 200000;
-  if (s_rs_err_i < -200000) s_rs_err_i = -200000;
+  if (s_rs_err_i > RS_ERR_I_MAX) s_rs_err_i = RS_ERR_I_MAX;
+  if (s_rs_err_i < -RS_ERR_I_MAX) s_rs_err_i = -RS_ERR_I_MAX;
 
-  // Gains chosen to be gentle; clamp to +-5000ppm.
-  int32_t adj_ppm = (err * 2000) / target + (s_rs_err_i * 50) / target;
-  if (adj_ppm > 5000) adj_ppm = 5000;
-  if (adj_ppm < -5000) adj_ppm = -5000;
+  int32_t adj_ppm_raw = (err * 20000) / target + (s_rs_err_i * 500) / target;
+  int32_t adj_ppm = adj_ppm_raw;
+  if (adj_ppm > RS_PPM_MAX) adj_ppm = RS_PPM_MAX;
+  if (adj_ppm < -RS_PPM_MAX) adj_ppm = -RS_PPM_MAX;
+  if (adj_ppm != adj_ppm_raw) {
+    static uint32_t s_sat_last_ms = 0;
+    if ((uint32_t)(now - s_sat_last_ms) > 1000U) {
+      g_dbg_event_flags |= (1U << 2);
+      s_sat_last_ms = now;
+    }
+  }
 
   s_rs_step_q16 = 65536 + (int32_t)(((int64_t)adj_ppm * 65536) / 1000000LL);
 
+  g_dbg_rs_step_ppm = adj_ppm;
+  g_dbg_rs_err = err;
+  g_dbg_rs_err_i = s_rs_err_i;
+
   uint32_t frames = halfwords / 2U;
   for (uint32_t i = 0; i < frames; i++) {
+    uint32_t w_now = ring_w;
+    if (w_now != w) {
+      w = w_now;
+      __DMB();
+      level_u = ring_level_from(w, r);
+    }
+
     int16_t s = resampler_next(&r, w, &level_u);
+    if (level_u < g_dbg_level_min) g_dbg_level_min = level_u;
     dst[i * 2U + 0U] = s;
     dst[i * 2U + 1U] = s;
     last_sample = s;
   }
 
-  // Commit read pointer (single atomic store).
+  __DMB();
   ring_r = r;
-  g_usb_audio_ring_level_hw = level_u;
+
+  uint32_t w_final = ring_w;
+  __DMB();
+  g_usb_audio_ring_level_hw = ring_level_from(w_final, r);
 }
 
 static void MX_I2S2_Init(uint32_t freq) {
@@ -289,7 +319,6 @@ static void MX_I2S2_Init(uint32_t freq) {
 }
 
 static void StartI2SIfNeeded(void) {
-  // Start (or restart) I2S DMA only if not already running.
   const HAL_I2S_StateTypeDef st = HAL_I2S_GetState(&hi2s2);
   if ((st == HAL_I2S_STATE_BUSY_TX) || (st == HAL_I2S_STATE_BUSY_TX_RX)) {
     return;
@@ -306,6 +335,8 @@ static int8_t AUDIO_Init(uint32_t AudioFreq, uint32_t Volume, uint32_t options) 
   ring_w = 0;
   ring_r = 0;
   last_sample = 0;
+  s_i2s_started = 0;
+  s_playing = 0;
   g_usb_audio_last_packet_ms = 0;
   g_usb_audio_last_signal_ms = 0;
   g_usb_audio_ring_level_hw = 0;
@@ -313,9 +344,17 @@ static int8_t AUDIO_Init(uint32_t AudioFreq, uint32_t Volume, uint32_t options) 
   s_rs_phase_q16 = 0;
   s_rs_step_q16 = 65536;
   s_rs_err_i = 0;
+  g_dbg_level_min = 0xFFFFFFFF;
+  g_dbg_level_max = 0;
+  g_underruns = 0;
+  g_overruns = 0;
+  g_dbg_fill_calls = 0;
+  g_dbg_usb_packets = 0;
+  g_dbg_event_flags = 0;
+  g_dbg_break_reason = 0;
+  g_dbg_rs_step_ppm = 0;
 
   MX_I2S2_Init(AudioFreq);
-  StartI2SIfNeeded();
   return 0;
 }
 
@@ -329,8 +368,6 @@ static int8_t AUDIO_AudioCmd(uint8_t *pbuf, uint32_t size, uint8_t cmd) {
   (void)pbuf;
   (void)size;
   (void)cmd;
-  // We use PeriodicTC packets + our own ring buffer to drive I2S, so no-op here.
-  StartI2SIfNeeded();
   return 0;
 }
 
@@ -347,7 +384,6 @@ static int8_t AUDIO_MuteCtl(uint8_t cmd) {
 static int8_t AUDIO_PeriodicTC(uint8_t *pbuf, uint32_t size, uint8_t cmd) {
   (void)cmd;
 
-  // Expect 16-bit stereo PCM from host (little-endian, interleaved L,R).
   if ((size == 0U) || ((size & 1U) != 0U)) {
     return 0;
   }
@@ -357,7 +393,6 @@ static int8_t AUDIO_PeriodicTC(uint8_t *pbuf, uint32_t size, uint8_t cmd) {
   uint32_t now = HAL_GetTick();
   g_usb_audio_last_packet_ms = now;
 
-  // Downmix stereo -> mono and push mono samples into ring.
   int16_t out[(USB_PACKET_BYTES / 2U) / 2U + 4U];
   uint32_t out_n = 0U;
   int32_t peak_abs = 0;
@@ -387,14 +422,22 @@ static int8_t AUDIO_PeriodicTC(uint8_t *pbuf, uint32_t size, uint8_t cmd) {
     ring_write(out, out_n);
   }
 
-  // Simple "has sound" detector (tunable). When host pauses, it typically sends silence,
-  // so the LED will turn off after a short timeout.
-  const int32_t SIGNAL_THRESHOLD = 300; // ~ -40dBFS-ish for 16-bit PCM
+  s_playing = 1;
+  g_dbg_usb_packets++;
+
+  if (!s_i2s_started) {
+    uint32_t lvl = ring_level();
+    if (lvl >= RING_SAMPLES / 2U) {
+      s_i2s_started = 1;
+      StartI2SIfNeeded();
+    }
+  }
+
+  const int32_t SIGNAL_THRESHOLD = 300;
   if (peak_abs >= SIGNAL_THRESHOLD) {
     g_usb_audio_last_signal_ms = now;
   }
 
-  g_packets++;
   return 0;
 }
 
@@ -424,7 +467,9 @@ void HAL_I2S_ErrorCallback(I2S_HandleTypeDef *hi2s) {
     return;
   }
 
-  // Best-effort recovery.
+  g_dbg_event_flags |= (1U << 3);
+  DebugBreakOnce(4U);
+
   (void)HAL_I2S_DMAStop(hi2s);
-  StartI2SIfNeeded();
+  s_i2s_started = 0;
 }

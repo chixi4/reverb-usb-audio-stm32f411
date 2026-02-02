@@ -1,7 +1,11 @@
 {
   "permissions": {
     "allow": [
-      "Bash(pyocd list:*)"
+      "Bash(pyocd list:*)",
+      "Bash(findstr:*)",
+      "Bash(python -m pip:*)",
+      "Bash(python -m pyocd list:*)",
+      "Bash(python -m pyocd:*)"
     ]
   }
 }

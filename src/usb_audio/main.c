@@ -2,43 +2,153 @@
 
 #include "usb_device.h"
 #include "usbd_audio_if.h"
+#include "ssd1306.h"
+
+#include <stdio.h>
 
 static void SystemClock_Config(void);
 static void GPIO_Init(void);
 static void Error_Blink(void);
+static void MX_I2C1_Init(void);
 
 extern volatile uint8_t g_usb_bus_reset_seen;
+extern volatile uint32_t g_underruns;
+extern volatile uint32_t g_overruns;
+extern volatile uint32_t g_dbg_fill_calls;
+extern volatile uint32_t g_dbg_usb_packets;
+extern volatile uint32_t g_dbg_level_min;
+extern volatile uint32_t g_dbg_level_max;
+extern volatile int32_t g_dbg_rs_step_ppm;
+extern volatile uint32_t g_usb_audio_ring_level_hw;
+extern volatile uint32_t g_usb_audio_last_packet_ms;
+extern volatile uint32_t g_dbg_break_reason;
+extern volatile uint32_t g_dbg_event_flags;
 
 static void Led_Set(uint8_t on) {
-  // LED is active-low on this board.
   HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, on ? GPIO_PIN_RESET : GPIO_PIN_SET);
 }
+
+static I2C_HandleTypeDef hi2c1;
+static SSD1306_Handle s_oled;
+static uint8_t s_oled_ok = 0;
 
 int main(void) {
   HAL_Init();
   SystemClock_Config();
   GPIO_Init();
+  MX_I2C1_Init();
 
   MX_USB_DEVICE_Init();
+
+  static uint32_t dbg_blink_until = 0;
+  static uint32_t dbg_blink_flags = 0;
+
+  uint32_t last_oled_ms = 0;
+  uint32_t last_oled_usb = 0;
+  uint32_t last_oled_fill = 0;
+
+  s_oled_ok = SSD1306_Init(&s_oled, &hi2c1);
 
   while (1) {
     uint32_t now = HAL_GetTick();
 
-    // Turn LED on when we detect non-silent audio samples recently.
-    // If the player pauses (silence), LED will turn off shortly.
+    uint32_t flags = g_dbg_event_flags;
+    if (flags != 0U) {
+      dbg_blink_flags |= flags;
+      g_dbg_event_flags = 0U;
+      dbg_blink_until = now + 500U;
+    }
+
+    if ((dbg_blink_until != 0U) && ((int32_t)(now - dbg_blink_until) < 0)) {
+      if ((dbg_blink_flags & (1U << 3)) != 0U) {
+        Led_Set(((now / 500U) & 1U) != 0U);
+      } else if ((dbg_blink_flags & (1U << 0)) != 0U) {
+        Led_Set(((now / 50U) & 1U) != 0U);
+      } else if ((dbg_blink_flags & (1U << 1)) != 0U) {
+        Led_Set(((now / 125U) & 1U) != 0U);
+      } else if ((dbg_blink_flags & (1U << 2)) != 0U) {
+        Led_Set(((now / 250U) & 1U) != 0U);
+      }
+      HAL_Delay(10);
+      continue;
+    }
+    dbg_blink_until = 0U;
+    dbg_blink_flags = 0U;
+
+    if (s_oled_ok && (uint32_t)(now - last_oled_ms) >= 500U) {
+      uint32_t prev_oled_ms = last_oled_ms;
+      last_oled_ms = now;
+
+      uint32_t usb = g_dbg_usb_packets;
+      uint32_t fill = g_dbg_fill_calls;
+
+      uint32_t dt = (prev_oled_ms == 0U) ? 500U : (uint32_t)(now - prev_oled_ms);
+      if (dt == 0U) dt = 1U;
+      uint32_t usb_rate = (usb - last_oled_usb) * 1000U / dt;
+      uint32_t fill_rate = (fill - last_oled_fill) * 1000U / dt;
+      last_oled_usb = usb;
+      last_oled_fill = fill;
+
+      char line[24];
+      SSD1306_Fill(&s_oled, 0U);
+
+      (void)snprintf(line, sizeof(line), "UR%lu OV%lu",
+                     (unsigned long)g_underruns, (unsigned long)g_overruns);
+      SSD1306_DrawString(&s_oled, 0, 0, line);
+
+      (void)snprintf(line, sizeof(line), "LVL%lu mn%lu mx%lu",
+                     (unsigned long)g_usb_audio_ring_level_hw,
+                     (unsigned long)g_dbg_level_min,
+                     (unsigned long)g_dbg_level_max);
+      SSD1306_DrawString(&s_oled, 0, 8, line);
+
+      (void)snprintf(line, sizeof(line), "USB%lu/s F%lu/s",
+                     (unsigned long)usb_rate, (unsigned long)fill_rate);
+      SSD1306_DrawString(&s_oled, 0, 16, line);
+
+      (void)snprintf(line, sizeof(line), "PPM%ld BRK%lu",
+                     (long)g_dbg_rs_step_ppm, (unsigned long)g_dbg_break_reason);
+      SSD1306_DrawString(&s_oled, 0, 24, line);
+
+      uint32_t last_pkt = g_usb_audio_last_packet_ms;
+      uint32_t now2 = HAL_GetTick();
+      uint32_t age = 0U;
+      if (last_pkt != 0U) {
+        age = (now2 >= last_pkt) ? (now2 - last_pkt) : 0U;
+      }
+      (void)snprintf(line, sizeof(line), "PKT age %lums", (unsigned long)age);
+      SSD1306_DrawString(&s_oled, 0, 32, line);
+
+      SSD1306_Update(&s_oled);
+    }
+
     uint8_t has_signal = 0;
     uint32_t last = g_usb_audio_last_signal_ms;
     if ((last != 0U) && ((now - last) < 200U)) {
       has_signal = 1;
     }
 
-    // If USB hasn't enumerated yet, keep LED off.
     if (!g_usb_bus_reset_seen) {
       has_signal = 0;
     }
 
     Led_Set(has_signal);
     HAL_Delay(20);
+  }
+}
+
+static void MX_I2C1_Init(void) {
+  hi2c1.Instance = I2C1;
+  hi2c1.Init.ClockSpeed = 400000;
+  hi2c1.Init.DutyCycle = I2C_DUTYCYCLE_2;
+  hi2c1.Init.OwnAddress1 = 0;
+  hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+  hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+  hi2c1.Init.OwnAddress2 = 0;
+  hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+  hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
+  if (HAL_I2C_Init(&hi2c1) != HAL_OK) {
+    s_oled_ok = 0;
   }
 }
 
@@ -52,7 +162,6 @@ static void GPIO_Init(void) {
   gpio.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOC, &gpio);
 
-  // LED off (active-low on this board).
   Led_Set(0);
 }
 
@@ -64,7 +173,6 @@ static void SystemClock_Config(void) {
   __HAL_RCC_PWR_CLK_ENABLE();
   __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE1);
 
-  // HSE = 25MHz, PLL -> SYSCLK = 96MHz, USB = 48MHz (PLLQ=4)
   osc.OscillatorType = RCC_OSCILLATORTYPE_HSE;
   osc.HSEState = RCC_HSE_ON;
   osc.PLL.PLLState = RCC_PLL_ON;
@@ -89,9 +197,7 @@ static void SystemClock_Config(void) {
     Error_Blink();
   }
 
-  // I2S clock: PLLI2S = 96MHz (derived from 1MHz after PLLM=25)
   periph.PeriphClockSelection = RCC_PERIPHCLK_I2S;
-  // STM32F411 requires PLLI2SM to be set so VCO input is 1..2 MHz (HSE=25MHz -> 1MHz here).
   periph.PLLI2S.PLLI2SM = 25;
   periph.PLLI2S.PLLI2SN = 192;
   periph.PLLI2S.PLLI2SR = 2;

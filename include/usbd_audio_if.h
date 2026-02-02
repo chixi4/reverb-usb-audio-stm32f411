@@ -19,6 +19,16 @@ extern volatile uint32_t g_usb_audio_last_signal_ms;
 extern volatile uint32_t g_usb_audio_ring_level_hw;
 extern volatile uint32_t g_usb_audio_ring_capacity_hw;
 
+extern volatile uint32_t g_underruns;
+extern volatile uint32_t g_overruns;
+extern volatile uint32_t g_dbg_fill_calls;
+extern volatile uint32_t g_dbg_usb_packets;
+extern volatile uint32_t g_dbg_level_min;
+extern volatile uint32_t g_dbg_level_max;
+extern volatile int32_t g_dbg_rs_step_ppm;
+extern volatile uint32_t g_dbg_event_flags;
+extern volatile uint32_t g_dbg_break_reason;
+
 /* USB Audio feedback value in 10.14 format (unused in adaptive mode). */
 void USBD_AUDIOIF_GetFeedback(uint8_t out3[3]);
 

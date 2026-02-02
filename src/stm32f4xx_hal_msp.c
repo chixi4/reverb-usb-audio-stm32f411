@@ -90,6 +90,32 @@ void HAL_I2S_MspDeInit(I2S_HandleTypeDef *hi2s) {
   }
 }
 
+void HAL_I2C_MspInit(I2C_HandleTypeDef *hi2c) {
+  if (!hi2c || hi2c->Instance != I2C1) {
+    return;
+  }
+
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_I2C1_CLK_ENABLE();
+
+  GPIO_InitTypeDef gpio = {0};
+  gpio.Pin = GPIO_PIN_6 | GPIO_PIN_7; // PB6=SCL, PB7=SDA
+  gpio.Mode = GPIO_MODE_AF_OD;
+  gpio.Pull = GPIO_PULLUP;
+  gpio.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+  gpio.Alternate = GPIO_AF4_I2C1;
+  HAL_GPIO_Init(GPIOB, &gpio);
+}
+
+void HAL_I2C_MspDeInit(I2C_HandleTypeDef *hi2c) {
+  if (!hi2c || hi2c->Instance != I2C1) {
+    return;
+  }
+
+  __HAL_RCC_I2C1_CLK_DISABLE();
+  HAL_GPIO_DeInit(GPIOB, GPIO_PIN_6 | GPIO_PIN_7);
+}
+
 void HAL_SPI_MspInit(SPI_HandleTypeDef *hspi) {
   if (!hspi || hspi->Instance != SPI1) {
     return;
