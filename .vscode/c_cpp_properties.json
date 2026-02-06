@@ -200,6 +200,8 @@
             ],
             "compilerPath": "C:/Users/lenovo/.platformio/packages/toolchain-gccarmnoneeabi/bin/arm-none-eabi-gcc.exe",
             "compilerArgs": [
+                "-mfpu=fpv4-sp-d16",
+                "-mfloat-abi=hard",
                 "-mthumb",
                 "-mcpu=cortex-m4",
                 ""

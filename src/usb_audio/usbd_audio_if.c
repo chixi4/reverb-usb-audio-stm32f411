@@ -1,5 +1,6 @@
 #include "usbd_audio_if.h"
 
+#include "reverb_fx.h"
 #include "stm32f4xx_hal.h"
 
 #include <string.h>
@@ -13,12 +14,17 @@
 #define I2S_HALFWORDS_PER_MS ((USBD_AUDIO_FREQ / 1000U) * 2U)
 #define I2S_DMA_HALFWORDS_TOTAL (I2S_HALFWORDS_PER_MS * I2S_HALF_MS * 2U)
 #define I2S_DMA_HALFWORDS_HALF (I2S_DMA_HALFWORDS_TOTAL / 2U)
+#define RING_R_PUBLISH_STRIDE 16U
 
 #define RING_MS 400U
 #define RING_SAMPLES ((USBD_AUDIO_FREQ / 1000U) * RING_MS)
+#define RING_TARGET_SAMPLES (RING_SAMPLES / 4U)
 
-#define RS_ERR_I_MAX 5000000
-#define RS_PPM_MAX 50000
+#define RS_ERR_I_MAX 800000
+#define RS_PPM_MAX 3000
+#ifndef AUDIO_ENABLE_BKPT
+#define AUDIO_ENABLE_BKPT 0U
+#endif
 
 static I2S_HandleTypeDef hi2s2;
 
@@ -42,6 +48,17 @@ volatile uint32_t g_dbg_fill_calls = 0;
 volatile uint32_t g_dbg_usb_packets = 0;
 volatile uint32_t g_dbg_event_flags = 0;
 volatile uint32_t g_dbg_break_reason = 0;
+volatile uint32_t g_dbg_usb_samples_in = 0;
+volatile uint32_t g_dbg_i2s_samples_out = 0;
+volatile uint32_t g_dbg_fill_cycles_last = 0;
+volatile uint32_t g_dbg_fill_cycles_max = 0;
+volatile uint8_t g_reverb_wet_target = REVERB_DEFAULT_WET;
+volatile uint8_t g_reverb_decay_target = REVERB_DEFAULT_DECAY;
+volatile uint8_t g_reverb_wet_applied = REVERB_DEFAULT_WET;
+volatile uint8_t g_reverb_decay_applied = REVERB_DEFAULT_DECAY;
+volatile uint32_t g_reverb_ctrl_seq = 0;
+volatile uint32_t g_reverb_ctrl_ack = 0;
+volatile uint32_t g_reverb_sat_count = 0;
 
 volatile uint32_t g_usb_audio_last_packet_ms = 0;
 volatile uint32_t g_usb_audio_last_signal_ms = 0;
@@ -60,6 +77,7 @@ static int32_t s_rs_err_i = 0;
 static uint32_t ring_level(void);
 static uint32_t ring_level_from(uint32_t w, uint32_t r);
 static void DebugBreakOnce(uint32_t reason);
+static void ProcessReverbControl(void);
 
 void USBD_AUDIOIF_GetFeedback(uint8_t out3[3]) {
   if (!out3) {
@@ -142,7 +160,10 @@ static void ring_write(const int16_t *src, uint32_t n) {
       g_overruns++;
       g_dbg_event_flags |= (1U << 1);
       DebugBreakOnce(2U);
-      break;
+      /* Buffer full: drop this single sample and continue, instead of
+         dropping the rest of the whole USB packet (which causes harsher
+         pitch jumps and audible tearing). */
+      continue;
     }
 
     ring_buf[w] = src[i];
@@ -178,7 +199,34 @@ static void DebugBreakOnce(uint32_t reason) {
   s_broken = 1;
   g_dbg_break_reason = reason;
   __DMB();
+#if AUDIO_ENABLE_BKPT
   __BKPT(0);
+#endif
+}
+
+static void ProcessReverbControl(void) {
+  uint32_t seq = g_reverb_ctrl_seq;
+  if (seq == g_reverb_ctrl_ack) {
+    return;
+  }
+
+  uint8_t wet = g_reverb_wet_target;
+  uint8_t decay = g_reverb_decay_target;
+  if (wet > 100U) wet = 100U;
+  if (decay > 100U) decay = 100U;
+
+  Reverb_SetParams(wet, decay);
+  g_reverb_wet_applied = wet;
+  g_reverb_decay_applied = decay;
+  __DMB();
+  g_reverb_ctrl_ack = seq;
+}
+
+void USBD_AUDIOIF_Process(void) {
+  ReverbStats st;
+  Reverb_GetStats(&st);
+  g_reverb_sat_count = st.sat_count;
+  ProcessReverbControl();
 }
 
 static int16_t resampler_next(uint32_t *r, uint32_t w, uint32_t *level) {
@@ -238,6 +286,7 @@ static int16_t resampler_next(uint32_t *r, uint32_t w, uint32_t *level) {
 }
 
 static void FillI2sBuffer(int16_t *dst, uint32_t halfwords) {
+  uint32_t cyc0 = DWT->CYCCNT;
   g_dbg_fill_calls++;
 
   uint32_t r = ring_r;
@@ -253,16 +302,37 @@ static void FillI2sBuffer(int16_t *dst, uint32_t halfwords) {
   uint32_t last_pkt = g_usb_audio_last_packet_ms;
   if ((last_pkt == 0U) || ((now - last_pkt) > 50U)) {
     s_playing = 0;
+    s_rs_err_i = 0;
+    s_rs_step_q16 = 65536;
   }
 
-  const int32_t target = (int32_t)(RING_SAMPLES / 2U);
+  const int32_t target = (int32_t)RING_TARGET_SAMPLES;
   int32_t err = (int32_t)level_u - target;
+  int32_t abs_err = (err >= 0) ? err : -err;
+  int32_t deadband = target / 64;
+  if (deadband < 32) {
+    deadband = 32;
+  }
 
-  s_rs_err_i += err;
-  if (s_rs_err_i > RS_ERR_I_MAX) s_rs_err_i = RS_ERR_I_MAX;
-  if (s_rs_err_i < -RS_ERR_I_MAX) s_rs_err_i = -RS_ERR_I_MAX;
+  if (abs_err <= deadband) {
+    s_rs_err_i = (s_rs_err_i * 31) / 32;
+  } else {
+    s_rs_err_i += err;
+    if (s_rs_err_i > RS_ERR_I_MAX) s_rs_err_i = RS_ERR_I_MAX;
+    if (s_rs_err_i < -RS_ERR_I_MAX) s_rs_err_i = -RS_ERR_I_MAX;
+  }
 
-  int32_t adj_ppm_raw = (err * 20000) / target + (s_rs_err_i * 500) / target;
+  int64_t p_term = ((int64_t)err * 6000LL) / (int64_t)target;
+  int64_t i_term = ((int64_t)s_rs_err_i * 20LL) / (int64_t)target;
+  int64_t adj_ppm_raw64 = p_term + i_term;
+  int32_t adj_ppm_raw;
+  if (adj_ppm_raw64 > 2147483647LL) {
+    adj_ppm_raw = 2147483647;
+  } else if (adj_ppm_raw64 < -2147483648LL) {
+    adj_ppm_raw = -2147483648LL;
+  } else {
+    adj_ppm_raw = (int32_t)adj_ppm_raw64;
+  }
   int32_t adj_ppm = adj_ppm_raw;
   if (adj_ppm > RS_PPM_MAX) adj_ppm = RS_PPM_MAX;
   if (adj_ppm < -RS_PPM_MAX) adj_ppm = -RS_PPM_MAX;
@@ -274,13 +344,18 @@ static void FillI2sBuffer(int16_t *dst, uint32_t halfwords) {
     }
   }
 
-  s_rs_step_q16 = 65536 + (int32_t)(((int64_t)adj_ppm * 65536) / 1000000LL);
+  int32_t step_target_q16 = 65536 + (int32_t)(((int64_t)adj_ppm * 65536) / 1000000LL);
+  s_rs_step_q16 += (step_target_q16 - s_rs_step_q16) / 8;
+  if (s_rs_step_q16 < 60000) s_rs_step_q16 = 60000;
+  if (s_rs_step_q16 > 71000) s_rs_step_q16 = 71000;
 
-  g_dbg_rs_step_ppm = adj_ppm;
+  g_dbg_rs_step_ppm = (int32_t)(((int64_t)(s_rs_step_q16 - 65536) * 1000000LL) / 65536LL);
   g_dbg_rs_err = err;
   g_dbg_rs_err_i = s_rs_err_i;
+  ProcessReverbControl();
 
   uint32_t frames = halfwords / 2U;
+  g_dbg_i2s_samples_out += frames;
   for (uint32_t i = 0; i < frames; i++) {
     uint32_t w_now = ring_w;
     if (w_now != w) {
@@ -290,6 +365,7 @@ static void FillI2sBuffer(int16_t *dst, uint32_t halfwords) {
     }
 
     int16_t s = resampler_next(&r, w, &level_u);
+    s = Reverb_ProcessSample(s);
     if (s_muted) {
       s = 0;
     }
@@ -297,6 +373,13 @@ static void FillI2sBuffer(int16_t *dst, uint32_t halfwords) {
     dst[i * 2U + 0U] = s;
     dst[i * 2U + 1U] = s;
     last_sample = s;
+
+    /* Publish consumer progress during long DMA fills so USB write path
+       sees fresh free-space instead of waiting until callback end. */
+    if ((i & (RING_R_PUBLISH_STRIDE - 1U)) == 0U) {
+      __DMB();
+      ring_r = r;
+    }
   }
 
   __DMB();
@@ -305,6 +388,13 @@ static void FillI2sBuffer(int16_t *dst, uint32_t halfwords) {
   uint32_t w_final = ring_w;
   __DMB();
   g_usb_audio_ring_level_hw = ring_level_from(w_final, r);
+
+  uint32_t cyc1 = DWT->CYCCNT;
+  uint32_t dt = cyc1 - cyc0;
+  g_dbg_fill_cycles_last = dt;
+  if (dt > g_dbg_fill_cycles_max) {
+    g_dbg_fill_cycles_max = dt;
+  }
 }
 
 static void MX_I2S2_Init(uint32_t freq) {
@@ -325,11 +415,19 @@ static void MX_I2S2_Init(uint32_t freq) {
 static void StartI2SIfNeeded(void) {
   const HAL_I2S_StateTypeDef st = HAL_I2S_GetState(&hi2s2);
   if ((st == HAL_I2S_STATE_BUSY_TX) || (st == HAL_I2S_STATE_BUSY_TX_RX)) {
+    s_i2s_started = 1U;
     return;
   }
 
   memset(i2s_dma_buf, 0, sizeof(i2s_dma_buf));
-  (void)HAL_I2S_Transmit_DMA(&hi2s2, (uint16_t *)i2s_dma_buf, (uint16_t)I2S_DMA_HALFWORDS_TOTAL);
+  if (HAL_I2S_Transmit_DMA(&hi2s2, (uint16_t *)i2s_dma_buf, (uint16_t)I2S_DMA_HALFWORDS_TOTAL) ==
+      HAL_OK) {
+    s_i2s_started = 1U;
+  } else {
+    s_i2s_started = 0U;
+    g_dbg_event_flags |= (1U << 3);
+    DebugBreakOnce(4U);
+  }
 }
 
 static int8_t AUDIO_Init(uint32_t AudioFreq, uint32_t Volume, uint32_t options) {
@@ -357,7 +455,24 @@ static int8_t AUDIO_Init(uint32_t AudioFreq, uint32_t Volume, uint32_t options) 
   g_dbg_event_flags = 0;
   g_dbg_break_reason = 0;
   g_dbg_rs_step_ppm = 0;
+  g_dbg_usb_samples_in = 0;
+  g_dbg_i2s_samples_out = 0;
+  g_dbg_fill_cycles_last = 0;
+  g_dbg_fill_cycles_max = 0;
   s_muted = 0;
+  g_reverb_wet_target = REVERB_DEFAULT_WET;
+  g_reverb_decay_target = REVERB_DEFAULT_DECAY;
+  g_reverb_wet_applied = REVERB_DEFAULT_WET;
+  g_reverb_decay_applied = REVERB_DEFAULT_DECAY;
+  g_reverb_ctrl_seq = 0U;
+  g_reverb_ctrl_ack = 0U;
+  g_reverb_sat_count = 0U;
+
+  Reverb_Init(AudioFreq, g_reverb_wet_target, g_reverb_decay_target);
+
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+  DWT->CYCCNT = 0U;
 
   MX_I2S2_Init(AudioFreq);
   return 0;
@@ -366,6 +481,7 @@ static int8_t AUDIO_Init(uint32_t AudioFreq, uint32_t Volume, uint32_t options) 
 static int8_t AUDIO_DeInit(uint32_t options) {
   (void)options;
   (void)HAL_I2S_DMAStop(&hi2s2);
+  Reverb_Reset();
   return 0;
 }
 
@@ -425,15 +541,20 @@ static int8_t AUDIO_PeriodicTC(uint8_t *pbuf, uint32_t size, uint8_t cmd) {
 
   if (out_n != 0U) {
     ring_write(out, out_n);
+    g_dbg_usb_samples_in += out_n;
   }
 
+  if (s_playing == 0U) {
+    s_rs_err_i = 0;
+    s_rs_phase_q16 = 0;
+    s_rs_step_q16 = 65536;
+  }
   s_playing = 1;
   g_dbg_usb_packets++;
 
   if (!s_i2s_started) {
     uint32_t lvl = ring_level();
-    if (lvl >= RING_SAMPLES / 2U) {
-      s_i2s_started = 1;
+    if (lvl >= RING_TARGET_SAMPLES) {
       StartI2SIfNeeded();
     }
   }

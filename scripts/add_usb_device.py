@@ -3,6 +3,17 @@ Import("env")
 import os
 
 
+def _force_hardfloat_flags():
+    # Platform defaults may keep linker in soft-float mode unless we set LINKFLAGS explicitly.
+    hardfloat = ["-mfpu=fpv4-sp-d16", "-mfloat-abi=hard"]
+
+    for key in ("CCFLAGS", "CXXFLAGS", "LINKFLAGS", "ASFLAGS"):
+        vals = [str(v) for v in env.get(key, [])]
+        vals = [v for v in vals if v != "-mfloat-abi=soft"]
+        env[key] = vals
+        env.AppendUnique(**{key: hardfloat})
+
+
 def _add_st_usb_device_library():
     platform = env.PioPlatform()
     framework_dir = platform.get_package_dir("framework-stm32cubef4")
@@ -38,3 +49,4 @@ def _add_st_usb_device_library():
 
 
 _add_st_usb_device_library()
+_force_hardfloat_flags()

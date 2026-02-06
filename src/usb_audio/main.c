@@ -1,5 +1,6 @@
 #include "stm32f4xx_hal.h"
 
+#include "reverb_fx.h"
 #include "usb_device.h"
 #include "usbd_audio_if.h"
 #include "ssd1306.h"
@@ -51,6 +52,7 @@ int main(void) {
 
   while (1) {
     uint32_t now = HAL_GetTick();
+    USBD_AUDIOIF_Process();
 
     uint32_t flags = g_dbg_event_flags;
     if (flags != 0U) {
@@ -118,6 +120,15 @@ int main(void) {
       }
       (void)snprintf(line, sizeof(line), "PKT age %lums", (unsigned long)age);
       SSD1306_DrawString(&s_oled, 0, 32, line);
+
+      uint8_t wet = 0U;
+      uint8_t decay = 0U;
+      Reverb_GetParams(&wet, &decay);
+      ReverbStats rstats;
+      Reverb_GetStats(&rstats);
+      (void)snprintf(line, sizeof(line), "REV W%u D%u S%lu", wet, decay,
+                     (unsigned long)(rstats.sat_count % 10000UL));
+      SSD1306_DrawString(&s_oled, 0, 40, line);
 
       SSD1306_Update(&s_oled);
     }
@@ -199,7 +210,9 @@ static void SystemClock_Config(void) {
 
   periph.PeriphClockSelection = RCC_PERIPHCLK_I2S;
   periph.PLLI2S.PLLI2SM = 25;
-  periph.PLLI2S.PLLI2SN = 192;
+  /* 25MHz HSE -> PLLI2S VCO 384MHz, /2 => 192MHz I2S kernel clock.
+     With 16-bit stereo + MCLK off, divider can hit exact 48kHz LRCK. */
+  periph.PLLI2S.PLLI2SN = 384;
   periph.PLLI2S.PLLI2SR = 2;
   if (HAL_RCCEx_PeriphCLKConfig(&periph) != HAL_OK) {
     Error_Blink();

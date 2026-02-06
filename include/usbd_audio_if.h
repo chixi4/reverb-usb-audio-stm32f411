@@ -28,9 +28,21 @@ extern volatile uint32_t g_dbg_level_max;
 extern volatile int32_t g_dbg_rs_step_ppm;
 extern volatile uint32_t g_dbg_event_flags;
 extern volatile uint32_t g_dbg_break_reason;
+extern volatile uint32_t g_dbg_usb_samples_in;
+extern volatile uint32_t g_dbg_i2s_samples_out;
+extern volatile uint32_t g_dbg_fill_cycles_last;
+extern volatile uint32_t g_dbg_fill_cycles_max;
+extern volatile uint8_t g_reverb_wet_target;
+extern volatile uint8_t g_reverb_decay_target;
+extern volatile uint8_t g_reverb_wet_applied;
+extern volatile uint8_t g_reverb_decay_applied;
+extern volatile uint32_t g_reverb_ctrl_seq;
+extern volatile uint32_t g_reverb_ctrl_ack;
+extern volatile uint32_t g_reverb_sat_count;
 
 /* USB Audio feedback value in 10.14 format (unused in adaptive mode). */
 void USBD_AUDIOIF_GetFeedback(uint8_t out3[3]);
+void USBD_AUDIOIF_Process(void);
 
 #ifdef __cplusplus
 }

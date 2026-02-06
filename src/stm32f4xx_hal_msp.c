@@ -72,7 +72,7 @@ void HAL_I2S_MspInit(I2S_HandleTypeDef *hi2s) {
 
   __HAL_LINKDMA(hi2s, hdmatx, hdma_spi2_tx);
 
-  HAL_NVIC_SetPriority(DMA1_Stream4_IRQn, 4, 0);  // Higher priority than USB (5)
+  HAL_NVIC_SetPriority(DMA1_Stream4_IRQn, 6, 0);  // Keep USB IRQ ahead of I2S DMA.
   HAL_NVIC_EnableIRQ(DMA1_Stream4_IRQn);
 }
 
