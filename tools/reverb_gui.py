@@ -23,6 +23,11 @@ REQ_SYMBOLS = {
     "usb_pkts": "g_dbg_usb_packets",
 }
 
+OPT_SYMBOLS = {
+    "gain_target": "g_reverb_gain_target",
+    "gain_applied": "g_reverb_gain_applied",
+}
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 
@@ -52,7 +57,7 @@ def find_nm_exe() -> str:
 def load_symbols(elf_path: Path) -> dict:
     nm = find_nm_exe()
     p = subprocess.run([nm, "-n", str(elf_path)], capture_output=True, text=True, check=True)
-    found = {}
+    all_symbols = {}
     for line in p.stdout.splitlines():
         parts = line.strip().split()
         if len(parts) < 3:
@@ -62,12 +67,19 @@ def load_symbols(elf_path: Path) -> dict:
         except ValueError:
             continue
         name = parts[2]
-        for key, sym in REQ_SYMBOLS.items():
-            if name == sym:
-                found[key] = addr
+        all_symbols[name] = addr
+
+    found = {}
+    for key, sym in REQ_SYMBOLS.items():
+        if sym in all_symbols:
+            found[key] = all_symbols[sym]
     missing = [sym for k, sym in REQ_SYMBOLS.items() if k not in found]
     if missing:
         raise RuntimeError("Missing symbols in ELF: " + ", ".join(missing))
+
+    for key, sym in OPT_SYMBOLS.items():
+        if sym in all_symbols:
+            found[key] = all_symbols[sym]
     return found
 
 
@@ -102,13 +114,15 @@ class App:
         self.elf_var = tk.StringVar(value=str(find_default_elf()))
 
         self.status_var = tk.StringVar(value="Disconnected")
-        self.live_var = tk.StringVar(value="Applied W-- D-- | Seq --/--")
+        self.live_var = tk.StringVar(value="Applied W-- D-- G-- | Seq --/--")
         self.metrics_var = tk.StringVar(value="UR --  OV --  SAT --  PPM --  LVL --")
 
         self.wet_var = tk.IntVar(value=86)
         self.decay_var = tk.IntVar(value=93)
+        self.gain_var = tk.IntVar(value=100)
         self.applied_wet_var = tk.IntVar(value=0)
         self.applied_decay_var = tk.IntVar(value=0)
+        self.applied_gain_var = tk.IntVar(value=0)
         self.auto_tuning = False
 
         self._setup_styles()
@@ -149,7 +163,7 @@ class App:
         root_frame.pack(fill="both", expand=True)
 
         ttk.Label(root_frame, text="Cathedral Reverb Console", style="Title.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(root_frame, text="STM32F411 / SWD live control · Wet + Decay", style="Sub.TLabel").grid(row=1, column=0, sticky="w", pady=(0, 12))
+        ttk.Label(root_frame, text="STM32F411 / SWD live control · Wet + Decay + Gain", style="Sub.TLabel").grid(row=1, column=0, sticky="w", pady=(0, 12))
 
         main = ttk.Frame(root_frame, style="Root.TFrame")
         main.grid(row=2, column=0, sticky="nsew")
@@ -199,20 +213,27 @@ class App:
         self.decay_scale = ttk.Scale(parent, from_=0, to=100, variable=self.decay_var, command=self.on_slider)
         self.decay_scale.grid(row=7, column=1, columnspan=3, sticky="we", pady=(10, 0))
 
+        ttk.Label(parent, text="Output Gain (%)", style="CardText.TLabel").grid(row=8, column=0, sticky="w", pady=(10, 0))
+        self.gain_scale = ttk.Scale(parent, from_=40, to=200, variable=self.gain_var, command=self.on_slider)
+        self.gain_scale.grid(row=8, column=1, columnspan=3, sticky="we", pady=(10, 0))
+
         val = ttk.Frame(parent, style="Card2.TFrame", padding=10)
-        val.grid(row=8, column=0, columnspan=4, sticky="we", pady=(12, 0))
+        val.grid(row=9, column=0, columnspan=4, sticky="we", pady=(12, 0))
         self.wet_lbl = ttk.Label(val, text="Wet 86", style="Value.TLabel")
         self.decay_lbl = ttk.Label(val, text="Decay 93", style="Value.TLabel")
+        self.gain_lbl = ttk.Label(val, text="Gain 100%", style="Value.TLabel")
         self.wet_lbl.grid(row=0, column=0, sticky="w")
         self.decay_lbl.grid(row=0, column=1, sticky="w", padx=(16, 0))
-        ttk.Label(val, text="Target values sent to firmware (20 Hz throttled)", style="Small.TLabel").grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.gain_lbl.grid(row=0, column=2, sticky="w", padx=(16, 0))
+        ttk.Label(val, text="Target values sent to firmware (20 Hz throttled)", style="Small.TLabel").grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         presets = ttk.Frame(parent, style="Card.TFrame")
-        presets.grid(row=9, column=0, columnspan=4, sticky="we", pady=(12, 0))
-        ttk.Button(presets, text="Huge Tail", style="Ghost.TButton", command=lambda: self.set_preset(100, 100)).pack(side="left")
-        ttk.Button(presets, text="Cathedral", style="Ghost.TButton", command=lambda: self.set_preset(88, 95)).pack(side="left", padx=(8, 0))
-        ttk.Button(presets, text="Ambient", style="Ghost.TButton", command=lambda: self.set_preset(74, 86)).pack(side="left", padx=(8, 0))
-        ttk.Button(presets, text="Tight Room", style="Ghost.TButton", command=lambda: self.set_preset(35, 58)).pack(side="left", padx=(8, 0))
+        presets.grid(row=10, column=0, columnspan=4, sticky="we", pady=(12, 0))
+        ttk.Button(presets, text="Huge Tail", style="Ghost.TButton", command=lambda: self.set_preset(100, 100, 138)).pack(side="left")
+        ttk.Button(presets, text="Cathedral", style="Ghost.TButton", command=lambda: self.set_preset(88, 95, 124)).pack(side="left", padx=(8, 0))
+        ttk.Button(presets, text="Ambient", style="Ghost.TButton", command=lambda: self.set_preset(74, 86, 112)).pack(side="left", padx=(8, 0))
+        ttk.Button(presets, text="Tight Room", style="Ghost.TButton", command=lambda: self.set_preset(35, 58, 100)).pack(side="left", padx=(8, 0))
+        ttk.Button(presets, text="+6dB Boost", style="Ghost.TButton", command=lambda: self.set_gain_only(160)).pack(side="left", padx=(8, 0))
 
         for c in range(4):
             parent.columnconfigure(c, weight=1)
@@ -239,6 +260,9 @@ class App:
         ttk.Label(met, text="Applied Decay", style="Small.TLabel").grid(row=2, column=0, sticky="w", pady=(8, 0))
         self.decay_progress = ttk.Progressbar(met, maximum=100, variable=self.applied_decay_var)
         self.decay_progress.grid(row=3, column=0, sticky="we")
+        ttk.Label(met, text="Applied Gain (%)", style="Small.TLabel").grid(row=4, column=0, sticky="w", pady=(8, 0))
+        self.gain_progress = ttk.Progressbar(met, maximum=200, variable=self.applied_gain_var)
+        self.gain_progress.grid(row=5, column=0, sticky="we")
         met.columnconfigure(0, weight=1)
 
         ttk.Label(parent, text="Session Log", style="Small.TLabel").grid(row=5, column=0, sticky="w", pady=(12, 6))
@@ -287,11 +311,13 @@ class App:
             return v - 0x100000000
         return v
 
-    def write_params(self, wet: int, decay: int):
+    def write_params(self, wet: int, decay: int, gain: int):
         if self.target is None or self.syms is None:
             return
         self.target.write8(self.syms["wet_target"], wet)
         self.target.write8(self.syms["decay_target"], decay)
+        if "gain_target" in self.syms:
+            self.target.write8(self.syms["gain_target"], gain)
         seq = self.target.read32(self.syms["seq"]) & 0xFFFFFFFF
         self.target.write32(self.syms["seq"], (seq + 1) & 0xFFFFFFFF)
 
@@ -312,11 +338,17 @@ class App:
             self.elf_var.set(p)
             self.append_log(f"ELF selected: {p}")
 
-    def set_preset(self, wet: int, decay: int):
+    def set_preset(self, wet: int, decay: int, gain: int):
         self.wet_var.set(wet)
         self.decay_var.set(decay)
+        self.gain_var.set(gain)
         self.on_slider()
-        self.append_log(f"Preset -> Wet {wet}, Decay {decay}")
+        self.append_log(f"Preset -> Wet {wet}, Decay {decay}, Gain {gain}%")
+
+    def set_gain_only(self, gain: int):
+        self.gain_var.set(gain)
+        self.on_slider()
+        self.append_log(f"Gain preset -> {gain}%")
 
     def start_auto_tune(self):
         if self.target is None or self.syms is None:
@@ -335,9 +367,11 @@ class App:
     def measure_candidate(self, wet: int, decay: int) -> dict:
         self.wet_var.set(wet)
         self.decay_var.set(decay)
+        gain = max(40, min(200, int(self.gain_var.get())))
         self.wet_lbl.config(text=f"Wet {wet}")
         self.decay_lbl.config(text=f"Decay {decay}")
-        self.write_params(wet, decay)
+        self.gain_lbl.config(text=f"Gain {gain}%")
+        self.write_params(wet, decay, gain)
 
         settle_s = 0.20
         t_settle = time.time() + settle_s
@@ -438,14 +472,17 @@ class App:
 
             best_wet = int(best["wet"])
             best_decay = int(best["decay"])
-            self.write_params(best_wet, best_decay)
+            best_gain = max(40, min(200, int(self.gain_var.get())))
+            self.write_params(best_wet, best_decay, best_gain)
             self.wet_var.set(best_wet)
             self.decay_var.set(best_decay)
+            self.gain_var.set(best_gain)
             self.wet_lbl.config(text=f"Wet {best_wet}")
             self.decay_lbl.config(text=f"Decay {best_decay}")
+            self.gain_lbl.config(text=f"Gain {best_gain}%")
             self.read_live_state()
-            self.append_log(f"Auto tune done -> W{best_wet} D{best_decay}")
-            self.set_status(f"Auto tuned W{best_wet} D{best_decay}", "ok")
+            self.append_log(f"Auto tune done -> W{best_wet} D{best_decay} G{best_gain}%")
+            self.set_status(f"Auto tuned W{best_wet} D{best_decay} G{best_gain}%", "ok")
         except Exception as e:
             self.append_log(f"Auto tune failed: {e}")
             self.set_status(f"Auto tune failed: {e}", "bad")
@@ -456,8 +493,10 @@ class App:
     def on_slider(self, _evt=None):
         wet = int(self.wet_var.get())
         decay = int(self.decay_var.get())
+        gain = int(self.gain_var.get())
         self.wet_lbl.config(text=f"Wet {wet}")
         self.decay_lbl.config(text=f"Decay {decay}")
+        self.gain_lbl.config(text=f"Gain {gain}%")
 
         if self.apply_job is not None:
             self.root.after_cancel(self.apply_job)
@@ -473,6 +512,8 @@ class App:
                     "Build first with: pio run -e usb_audio"
                 )
             self.syms = load_symbols(elf_path)
+            if "gain_target" not in self.syms:
+                self.append_log("Firmware has no gain symbol; GUI will control Wet/Decay only.")
 
             self.session = ConnectHelper.session_with_chosen_probe(
                 unique_id=self.probe_var.get().strip(),
@@ -518,7 +559,8 @@ class App:
         try:
             wet = max(0, min(100, int(self.wet_var.get())))
             decay = max(0, min(100, int(self.decay_var.get())))
-            self.write_params(wet, decay)
+            gain = max(40, min(200, int(self.gain_var.get())))
+            self.write_params(wet, decay, gain)
             self.read_live_state()
         except Exception as e:
             self.set_status(f"Write error: {e}", "warn")
@@ -530,12 +572,16 @@ class App:
         try:
             wet = self.target.read8(self.syms["wet_applied"]) & 0xFF
             decay = self.target.read8(self.syms["decay_applied"]) & 0xFF
+            gain = int(self.gain_var.get())
+            if "gain_applied" in self.syms:
+                gain = self.target.read8(self.syms["gain_applied"]) & 0xFF
             seq = self.target.read32(self.syms["seq"]) & 0xFFFFFFFF
             ack = self.target.read32(self.syms["ack"]) & 0xFFFFFFFF
             m = self.read_metrics()
             self.applied_wet_var.set(wet)
             self.applied_decay_var.set(decay)
-            self.live_var.set(f"Applied W{wet} D{decay} | Seq {ack}/{seq}")
+            self.applied_gain_var.set(gain)
+            self.live_var.set(f"Applied W{wet} D{decay} G{gain}% | Seq {ack}/{seq}")
             if m:
                 self.metrics_var.set(
                     f"UR {m['ur']}  OV {m['ov']}  SAT {m['sat']}  PPM {m['ppm']}  LVL {m['lvl']}"

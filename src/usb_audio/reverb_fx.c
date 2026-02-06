@@ -4,7 +4,7 @@
 
 /* Densely-diffused mono hall:
  * input HP -> pre-delay -> early reflections -> 4 all-pass diffusers
- * -> 6-line modulated FDN with damping/DC blocking -> tone shaping -> soft limiter.
+ * -> 4-line modulated FDN with damping/DC blocking -> tone shaping -> soft limiter.
  *
  * Delay memories are int16 to keep RAM under control on STM32F411.
  * Internal math is float to avoid fixed-point overflow and reduce harsh distortion.
@@ -33,11 +33,13 @@
 #define RVB_SLEW_WET  0.0012f
 #define RVB_SLEW_FB   0.00025f
 #define RVB_SLEW_DAMP 0.00025f
+#define RVB_SLEW_GAIN 0.0010f
 
 /* Fixed voicing knobs tuned for a smoother long-tail character. */
 #define RVB_INPUT_DRIVE 0.58f
 #define RVB_WET_MAX     0.95f
-#define RVB_MAKEUP_GAIN 1.20f
+#define RVB_GAIN_MIN_PCT 40U
+#define RVB_GAIN_MAX_PCT 200U
 #define RVB_DCBLOCK_A   0.9955f
 #define RVB_TONE_LP_A   0.18f
 #define RVB_DENORM_EPS  1.0e-12f
@@ -100,12 +102,15 @@ static float s_tone_lp = 0.0f;
 
 static uint8_t s_wet_pct = REVERB_DEFAULT_WET;
 static uint8_t s_decay_pct = REVERB_DEFAULT_DECAY;
+static uint8_t s_gain_pct = REVERB_DEFAULT_GAIN;
 static float s_wet_cur = 0.0f;
 static float s_wet_tgt = 0.0f;
 static float s_fb_cur = 0.45f;
 static float s_fb_tgt = 0.45f;
 static float s_damp_cur = 0.30f;
 static float s_damp_tgt = 0.30f;
+static float s_gain_cur = 1.0f;
+static float s_gain_tgt = 1.0f;
 
 static ReverbStats s_stats;
 static uint8_t s_inited = 0U;
@@ -130,6 +135,16 @@ static uint8_t clamp_pct(int32_t v) {
   }
   if (v > 100) {
     return 100U;
+  }
+  return (uint8_t)v;
+}
+
+static uint8_t clamp_gain_pct(int32_t v) {
+  if (v < (int32_t)RVB_GAIN_MIN_PCT) {
+    return (uint8_t)RVB_GAIN_MIN_PCT;
+  }
+  if (v > (int32_t)RVB_GAIN_MAX_PCT) {
+    return (uint8_t)RVB_GAIN_MAX_PCT;
   }
   return (uint8_t)v;
 }
@@ -180,6 +195,8 @@ static float map_damp(uint8_t pct) {
   /* Higher decay gets darker feedback to avoid metallic ringing. */
   return 0.40f - (0.18f * x);
 }
+
+static float map_gain(uint8_t gain_pct) { return (float)gain_pct * 0.01f; }
 
 static void slew(float *cur, float tgt, float amount) {
   if (!cur) {
@@ -267,7 +284,7 @@ void Reverb_Reset(void) {
   s_lfo_phase[3] = 0x78123456U;
 }
 
-void Reverb_Init(uint32_t sample_rate_hz, uint8_t wet_pct, uint8_t decay_pct) {
+void Reverb_Init(uint32_t sample_rate_hz, uint8_t wet_pct, uint8_t decay_pct, uint8_t gain_pct) {
   uint32_t pre = (sample_rate_hz * 22U) / 1000U; /* ~22 ms at 48 kHz */
   if (pre < 96U) {
     pre = 96U;
@@ -279,15 +296,19 @@ void Reverb_Init(uint32_t sample_rate_hz, uint8_t wet_pct, uint8_t decay_pct) {
 
   s_wet_pct = clamp_pct((int32_t)wet_pct);
   s_decay_pct = clamp_pct((int32_t)decay_pct);
+  s_gain_pct = clamp_gain_pct((int32_t)gain_pct);
   s_stats.wet_pct = s_wet_pct;
   s_stats.decay_pct = s_decay_pct;
+  s_stats.gain_pct = s_gain_pct;
 
   s_wet_tgt = map_wet(s_wet_pct);
   s_fb_tgt = map_feedback(s_decay_pct);
   s_damp_tgt = map_damp(s_decay_pct);
+  s_gain_tgt = map_gain(s_gain_pct);
   s_wet_cur = s_wet_tgt;
   s_fb_cur = s_fb_tgt;
   s_damp_cur = s_damp_tgt;
+  s_gain_cur = s_gain_tgt;
 
   static const float lfo_rates[RVB_NUM_TANK] = {0.11f, 0.14f, 0.18f, 0.23f};
   if (sample_rate_hz == 0U) {
@@ -305,23 +326,29 @@ void Reverb_Init(uint32_t sample_rate_hz, uint8_t wet_pct, uint8_t decay_pct) {
   s_inited = 1U;
 }
 
-void Reverb_SetParams(uint8_t wet_pct, uint8_t decay_pct) {
+void Reverb_SetParams(uint8_t wet_pct, uint8_t decay_pct, uint8_t gain_pct) {
   s_wet_pct = clamp_pct((int32_t)wet_pct);
   s_decay_pct = clamp_pct((int32_t)decay_pct);
+  s_gain_pct = clamp_gain_pct((int32_t)gain_pct);
   s_stats.wet_pct = s_wet_pct;
   s_stats.decay_pct = s_decay_pct;
+  s_stats.gain_pct = s_gain_pct;
 
   s_wet_tgt = map_wet(s_wet_pct);
   s_fb_tgt = map_feedback(s_decay_pct);
   s_damp_tgt = map_damp(s_decay_pct);
+  s_gain_tgt = map_gain(s_gain_pct);
 }
 
-void Reverb_GetParams(uint8_t *wet_pct, uint8_t *decay_pct) {
+void Reverb_GetParams(uint8_t *wet_pct, uint8_t *decay_pct, uint8_t *gain_pct) {
   if (wet_pct) {
     *wet_pct = s_wet_pct;
   }
   if (decay_pct) {
     *decay_pct = s_decay_pct;
+  }
+  if (gain_pct) {
+    *gain_pct = s_gain_pct;
   }
 }
 
@@ -340,6 +367,7 @@ int16_t Reverb_ProcessSample(int16_t in_sample) {
   slew(&s_wet_cur, s_wet_tgt, RVB_SLEW_WET);
   slew(&s_fb_cur, s_fb_tgt, RVB_SLEW_FB);
   slew(&s_damp_cur, s_damp_tgt, RVB_SLEW_DAMP);
+  slew(&s_gain_cur, s_gain_tgt, RVB_SLEW_GAIN);
 
   float dry = q15_to_float(in_sample);
   float x = dc_block(dry, &s_in_hp_x, &s_in_hp_y) * RVB_INPUT_DRIVE;
@@ -400,8 +428,14 @@ int16_t Reverb_ProcessSample(int16_t in_sample) {
   s_tone_lp = zap_denorm(s_tone_lp);
   float wet_post = dc_block(s_tone_lp, &s_out_hp_x, &s_out_hp_y);
 
-  float out = ((1.0f - s_wet_cur) * dry) + (s_wet_cur * wet_post);
-  out *= RVB_MAKEUP_GAIN;
+  /* Wet-heavy presets naturally lose loudness because dry path is reduced and
+     late tail has lower RMS. Apply wet-dependent compensation plus user gain. */
+  float wet = s_wet_cur;
+  float wet2 = wet * wet;
+  float dry_mix = 1.0f - (0.58f * wet);
+  float wet_mix = wet * (1.0f + (0.95f * wet) + (0.45f * wet2));
+  float out = (dry_mix * dry) + (wet_mix * wet_post);
+  out *= s_gain_cur;
 
   /* Smooth limiter: less buzzy than hard clipping under high wet/decay settings. */
   float a = absf(out);

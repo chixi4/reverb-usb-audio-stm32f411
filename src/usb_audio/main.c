@@ -123,12 +123,15 @@ int main(void) {
 
       uint8_t wet = 0U;
       uint8_t decay = 0U;
-      Reverb_GetParams(&wet, &decay);
+      uint8_t gain = 0U;
+      Reverb_GetParams(&wet, &decay, &gain);
       ReverbStats rstats;
       Reverb_GetStats(&rstats);
-      (void)snprintf(line, sizeof(line), "REV W%u D%u S%lu", wet, decay,
-                     (unsigned long)(rstats.sat_count % 10000UL));
+      (void)snprintf(line, sizeof(line), "REV W%u D%u G%u", wet, decay, gain);
       SSD1306_DrawString(&s_oled, 0, 40, line);
+      (void)snprintf(line, sizeof(line), "SAT %lu", 
+                     (unsigned long)(rstats.sat_count % 10000UL));
+      SSD1306_DrawString(&s_oled, 0, 48, line);
 
       SSD1306_Update(&s_oled);
     }

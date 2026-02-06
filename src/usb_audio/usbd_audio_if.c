@@ -54,8 +54,10 @@ volatile uint32_t g_dbg_fill_cycles_last = 0;
 volatile uint32_t g_dbg_fill_cycles_max = 0;
 volatile uint8_t g_reverb_wet_target = REVERB_DEFAULT_WET;
 volatile uint8_t g_reverb_decay_target = REVERB_DEFAULT_DECAY;
+volatile uint8_t g_reverb_gain_target = REVERB_DEFAULT_GAIN;
 volatile uint8_t g_reverb_wet_applied = REVERB_DEFAULT_WET;
 volatile uint8_t g_reverb_decay_applied = REVERB_DEFAULT_DECAY;
+volatile uint8_t g_reverb_gain_applied = REVERB_DEFAULT_GAIN;
 volatile uint32_t g_reverb_ctrl_seq = 0;
 volatile uint32_t g_reverb_ctrl_ack = 0;
 volatile uint32_t g_reverb_sat_count = 0;
@@ -212,12 +214,16 @@ static void ProcessReverbControl(void) {
 
   uint8_t wet = g_reverb_wet_target;
   uint8_t decay = g_reverb_decay_target;
+  uint8_t gain = g_reverb_gain_target;
   if (wet > 100U) wet = 100U;
   if (decay > 100U) decay = 100U;
+  if (gain < 40U) gain = 40U;
+  if (gain > 200U) gain = 200U;
 
-  Reverb_SetParams(wet, decay);
+  Reverb_SetParams(wet, decay, gain);
   g_reverb_wet_applied = wet;
   g_reverb_decay_applied = decay;
+  g_reverb_gain_applied = gain;
   __DMB();
   g_reverb_ctrl_ack = seq;
 }
@@ -462,13 +468,15 @@ static int8_t AUDIO_Init(uint32_t AudioFreq, uint32_t Volume, uint32_t options) 
   s_muted = 0;
   g_reverb_wet_target = REVERB_DEFAULT_WET;
   g_reverb_decay_target = REVERB_DEFAULT_DECAY;
+  g_reverb_gain_target = REVERB_DEFAULT_GAIN;
   g_reverb_wet_applied = REVERB_DEFAULT_WET;
   g_reverb_decay_applied = REVERB_DEFAULT_DECAY;
+  g_reverb_gain_applied = REVERB_DEFAULT_GAIN;
   g_reverb_ctrl_seq = 0U;
   g_reverb_ctrl_ack = 0U;
   g_reverb_sat_count = 0U;
 
-  Reverb_Init(AudioFreq, g_reverb_wet_target, g_reverb_decay_target);
+  Reverb_Init(AudioFreq, g_reverb_wet_target, g_reverb_decay_target, g_reverb_gain_target);
 
   CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
   DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
