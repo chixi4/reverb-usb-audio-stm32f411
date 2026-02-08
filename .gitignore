@@ -3,6 +3,7 @@ nul
 
 # Generated logs and offline analysis artifacts
 logs/
+logs/**
 
 # Python cache artifacts
 **/__pycache__/
@@ -10,3 +11,11 @@ logs/
 
 # Native test/build artifacts
 tools/.native/
+tools/.native/**
+
+# Temporary screenshots and shared images
+tmp_*.png
+tb_image_share_*.png
+
+# Offline audio compare outputs
+*.wav
