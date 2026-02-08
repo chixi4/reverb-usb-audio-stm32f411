@@ -29,6 +29,14 @@
 
 #define UNDERRUN_FADE_NUM 32720
 #define UNDERRUN_FADE_DEN 32768
+#define REVERB_GATE_RAMP_MS 20U
+#define REVERB_GATE_RAMP_SAMPLES ((USBD_AUDIO_FREQ * REVERB_GATE_RAMP_MS) / 1000U)
+#define REVERB_GATE_MIX_STEP (1.0f / (float)REVERB_GATE_RAMP_SAMPLES)
+#define REVERB_GATE_LEVEL_ENV_A 0.0015f
+#define REVERB_GATE_COMP_SLEW_A 0.0010f
+#define REVERB_GATE_COMP_MIN 0.78f
+#define REVERB_GATE_COMP_MAX 1.22f
+#define REVERB_GATE_WET_TRIM 0.92f
 #ifndef AUDIO_ENABLE_BKPT
 #define AUDIO_ENABLE_BKPT 0U
 #endif
@@ -113,11 +121,17 @@ static uint32_t s_fb_acc_count = 0;
 static uint32_t s_rs_phase_q16 = 0;
 static int32_t s_rs_step_q16 = 65536;
 static int32_t s_rs_err_i = 0;
+static float s_reverb_gate_mix = 0.0f;
+static float s_reverb_dry_env = 1.0e-4f;
+static float s_reverb_wet_env = 1.0e-4f;
+static float s_reverb_gate_comp = 1.0f;
 
 static uint32_t ring_level(void);
 static uint32_t ring_level_from(uint32_t w, uint32_t r);
 static void DebugBreakOnce(uint32_t reason);
 static void ProcessReverbControl(void);
+static float absf_local(float x);
+static int16_t sat16_from_float_local(float x);
 
 void USBD_AUDIOIF_GetFeedback(uint8_t out3[3]) {
   if (!out3) {
@@ -226,6 +240,28 @@ static uint32_t ring_level_from(uint32_t w, uint32_t r) {
     return w - r;
   }
   return (RING_SAMPLES - r) + w;
+}
+
+static float absf_local(float x) {
+  if (x < 0.0f) {
+    return -x;
+  }
+  return x;
+}
+
+static int16_t sat16_from_float_local(float x) {
+  float y = x;
+  if (y > 32767.0f) {
+    y = 32767.0f;
+  } else if (y < -32768.0f) {
+    y = -32768.0f;
+  }
+  if (y >= 0.0f) {
+    y += 0.5f;
+  } else {
+    y -= 0.5f;
+  }
+  return (int16_t)y;
 }
 
 static void DebugBreakOnce(uint32_t reason) {
@@ -455,20 +491,59 @@ static void FillI2sBuffer(int16_t *dst, uint32_t halfwords) {
     }
 
     int16_t s = resampler_next(&r, w, &level_u);
+    int16_t out;
+    int16_t wet_s;
+    float dry_f;
+    float wet_f;
+    float out_f;
+    float target_mix;
+
     if (reverb_idle_silence) {
       s = 0;
-    } else {
-      if (g_reverb_key_gate_applied != 0U) {
-        s = Reverb_ProcessSample(s);
-      }
     }
+
+    dry_f = (float)s;
+    wet_s = Reverb_ProcessSample(s);
+    wet_f = (float)wet_s * REVERB_GATE_WET_TRIM;
+
+    target_mix = (g_reverb_key_gate_applied != 0U) ? 1.0f : 0.0f;
+    s_reverb_gate_mix += (target_mix - s_reverb_gate_mix) * REVERB_GATE_MIX_STEP;
+    if (s_reverb_gate_mix < 0.0f) {
+      s_reverb_gate_mix = 0.0f;
+    } else if (s_reverb_gate_mix > 1.0f) {
+      s_reverb_gate_mix = 1.0f;
+    }
+
+    s_reverb_dry_env += REVERB_GATE_LEVEL_ENV_A * (absf_local(dry_f) - s_reverb_dry_env);
+    s_reverb_wet_env += REVERB_GATE_LEVEL_ENV_A * (absf_local(wet_f) - s_reverb_wet_env);
+    if (s_reverb_dry_env < 1.0e-4f) {
+      s_reverb_dry_env = 1.0e-4f;
+    }
+    if (s_reverb_wet_env < 1.0e-4f) {
+      s_reverb_wet_env = 1.0e-4f;
+    }
+
+    {
+      float ratio = s_reverb_dry_env / s_reverb_wet_env;
+      float target_comp = ratio;
+      if (target_comp < REVERB_GATE_COMP_MIN) {
+        target_comp = REVERB_GATE_COMP_MIN;
+      } else if (target_comp > REVERB_GATE_COMP_MAX) {
+        target_comp = REVERB_GATE_COMP_MAX;
+      }
+      s_reverb_gate_comp += REVERB_GATE_COMP_SLEW_A * (target_comp - s_reverb_gate_comp);
+    }
+
+    out_f = ((1.0f - s_reverb_gate_mix) * dry_f) + (s_reverb_gate_mix * wet_f * s_reverb_gate_comp);
+    out = sat16_from_float_local(out_f);
+
     if (s_muted) {
-      s = 0;
+      out = 0;
     }
     if (level_u < level_min_local) level_min_local = level_u;
-    dst[i * 2U + 0U] = s;
-    dst[i * 2U + 1U] = s;
-    last_sample = s;
+    dst[i * 2U + 0U] = out;
+    dst[i * 2U + 1U] = out;
+    last_sample = out;
 
     /* Publish consumer progress during long DMA fills so USB write path
        sees fresh free-space instead of waiting until callback end. */
@@ -543,6 +618,10 @@ static int8_t AUDIO_Init(uint32_t AudioFreq, uint32_t Volume, uint32_t options) 
   s_rs_phase_q16 = 0;
   s_rs_step_q16 = 65536;
   s_rs_err_i = 0;
+  s_reverb_gate_mix = 0.0f;
+  s_reverb_dry_env = 1.0e-4f;
+  s_reverb_wet_env = 1.0e-4f;
+  s_reverb_gate_comp = 1.0f;
   g_dbg_level_min = 0xFFFFFFFF;
   g_dbg_level_max = 0;
   g_underruns = 0;

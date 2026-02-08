@@ -34,6 +34,14 @@ RVB_EXPORT void rvb_set_safety(uint16_t safety) { Reverb_SetSafety(safety); }
 
 RVB_EXPORT uint16_t rvb_get_safety(void) { return Reverb_GetSafety(); }
 
+RVB_EXPORT void rvb_set_diff_gain(uint8_t stage, uint16_t gain) {
+  Reverb_SetDiffGain(stage, gain);
+}
+
+RVB_EXPORT void rvb_get_diff_gains(uint16_t out8[REVERB_NUM_DIFF_STAGES]) {
+  Reverb_GetDiffGains(out8);
+}
+
 RVB_EXPORT int16_t rvb_process_sample(int16_t in_sample) {
   return Reverb_ProcessSample(in_sample);
 }
@@ -55,4 +63,3 @@ RVB_EXPORT uint32_t rvb_get_sat_count(void) {
   Reverb_GetStats(&st);
   return st.sat_count;
 }
-
