@@ -11,6 +11,12 @@ static void SystemClock_Config(void);
 static void GPIO_Init(void);
 static void Error_Blink(void);
 static void MX_I2C1_Init(void);
+static uint8_t UserKey_IsPressed(void);
+static void Reverb_ApplyKeyMode(uint8_t enabled);
+
+#define USER_KEY_PORT GPIOA
+#define USER_KEY_PIN GPIO_PIN_0
+#define USER_KEY_DEBOUNCE_COUNT 3U
 
 extern volatile uint8_t g_usb_bus_reset_seen;
 extern volatile uint32_t g_underruns;
@@ -22,6 +28,7 @@ extern volatile uint32_t g_dbg_level_max;
 extern volatile int32_t g_dbg_rs_step_ppm;
 extern volatile uint32_t g_usb_audio_ring_level_hw;
 extern volatile uint32_t g_usb_audio_last_packet_ms;
+extern volatile uint32_t g_usb_audio_last_signal_ms;
 extern volatile uint32_t g_dbg_break_reason;
 extern volatile uint32_t g_dbg_event_flags;
 
@@ -47,8 +54,13 @@ int main(void) {
   uint32_t last_oled_ms = 0;
   uint32_t last_oled_usb = 0;
   uint32_t last_oled_fill = 0;
+  uint8_t key_sample = UserKey_IsPressed();
+  uint8_t key_last = key_sample;
+  uint8_t key_stable_count = USER_KEY_DEBOUNCE_COUNT;
+  uint8_t reverb_enabled = 0U;
 
   s_oled_ok = SSD1306_Init(&s_oled, &hi2c1);
+  Reverb_ApplyKeyMode(reverb_enabled);
 
   while (1) {
     uint32_t now = HAL_GetTick();
@@ -131,8 +143,9 @@ int main(void) {
       Reverb_GetStats(&rstats);
       (void)snprintf(line, sizeof(line), "REV W%u D%u T%u K%u", wet, decay, tail, killdry);
       SSD1306_DrawString(&s_oled, 0, 40, line);
-      (void)snprintf(line, sizeof(line), "G%u SAT %lu", gain,
-                     (unsigned long)(rstats.sat_count % 10000UL));
+      (void)snprintf(line, sizeof(line), "G%u SAT %lu K%s", gain,
+                     (unsigned long)(rstats.sat_count % 10000UL),
+                     reverb_enabled ? "ON" : "OFF");
       SSD1306_DrawString(&s_oled, 0, 48, line);
 
       SSD1306_Update(&s_oled);
@@ -146,6 +159,21 @@ int main(void) {
 
     if (!g_usb_bus_reset_seen) {
       has_signal = 0;
+    }
+
+    key_sample = UserKey_IsPressed();
+    if (key_sample == key_last) {
+      if (key_stable_count < USER_KEY_DEBOUNCE_COUNT) {
+        key_stable_count++;
+      }
+    } else {
+      key_last = key_sample;
+      key_stable_count = 0U;
+    }
+
+    if ((key_stable_count >= USER_KEY_DEBOUNCE_COUNT) && (key_sample != reverb_enabled)) {
+      reverb_enabled = key_sample;
+      Reverb_ApplyKeyMode(reverb_enabled);
     }
 
     Led_Set(has_signal);
@@ -170,6 +198,7 @@ static void MX_I2C1_Init(void) {
 
 static void GPIO_Init(void) {
   __HAL_RCC_GPIOC_CLK_ENABLE();
+  __HAL_RCC_GPIOA_CLK_ENABLE();
 
   GPIO_InitTypeDef gpio = {0};
   gpio.Pin = GPIO_PIN_13;
@@ -178,7 +207,29 @@ static void GPIO_Init(void) {
   gpio.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOC, &gpio);
 
+  gpio.Pin = USER_KEY_PIN;
+  gpio.Mode = GPIO_MODE_INPUT;
+  gpio.Pull = GPIO_PULLUP;
+  gpio.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(USER_KEY_PORT, &gpio);
+
   Led_Set(0);
+}
+
+static uint8_t UserKey_IsPressed(void) {
+  return (HAL_GPIO_ReadPin(USER_KEY_PORT, USER_KEY_PIN) == GPIO_PIN_RESET) ? 1U : 0U;
+}
+
+static void Reverb_ApplyKeyMode(uint8_t enabled) {
+  uint32_t primask = __get_PRIMASK();
+
+  __disable_irq();
+  g_reverb_key_gate_target = (enabled != 0U) ? 1U : 0U;
+  g_reverb_ctrl_seq++;
+
+  if (primask == 0U) {
+    __enable_irq();
+  }
 }
 
 static void SystemClock_Config(void) {

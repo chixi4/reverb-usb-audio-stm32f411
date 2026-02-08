@@ -4,7 +4,7 @@
 
 /* Baseline mono hall algorithm.
  * Structure:
- * input HP -> optional pre-delay -> optional early reflections -> optional 4 diffusers
+ * input HP -> optional pre-delay -> optional early reflections -> optional multi diffusers
  * -> 4-line modulated FDN (optional feedback)
  * -> optional no-feedback washout extension (long feed-forward taps)
  * -> optional tone -> optional output HP -> optional limiter.
@@ -16,13 +16,22 @@
 #define RVB_PRE_MAX   2048U
 #define RVB_EARLY_MAX 1536U
 
-#define RVB_NUM_DIFF 4U
+#define RVB_NUM_DIFF 8U
+#define RVB_MAX_DIFF 8U
 #define RVB_NUM_TANK 4U
 
-#define RVB_DIFF0_LEN 149U
-#define RVB_DIFF1_LEN 211U
-#define RVB_DIFF2_LEN 307U
-#define RVB_DIFF3_LEN 421U
+#if (RVB_NUM_DIFF > RVB_MAX_DIFF)
+#error "RVB_NUM_DIFF exceeds RVB_MAX_DIFF"
+#endif
+
+#define RVB_DIFF0_LEN 277U
+#define RVB_DIFF1_LEN 401U
+#define RVB_DIFF2_LEN 613U
+#define RVB_DIFF3_LEN 887U
+#define RVB_DIFF4_LEN 1279U
+#define RVB_DIFF5_LEN 1823U
+#define RVB_DIFF6_LEN 157U
+#define RVB_DIFF7_LEN 239U
 
 #define RVB_TANK0_LEN 1783U
 #define RVB_TANK1_LEN 1999U
@@ -43,6 +52,11 @@
 #define RVB_WASH_MIN_TAIL_SCALE 0.35f
 #define RVB_WASH_MAX_TAIL_SCALE 1.70f
 
+#define RVB_LITE_BUF_LEN 2048U
+#define RVB_LITE_TAP0    389U
+#define RVB_LITE_TAP1    1201U
+#define RVB_LITE_LP_A    0.06f
+
 #define RVB_INPUT_DRIVE 0.58f
 #define RVB_WET_MAX     0.95f
 #define RVB_DCBLOCK_A   0.9955f
@@ -51,17 +65,30 @@
 
 #define RVB_BASELINE_MAX_WET       REVERB_MAX_WET
 #define RVB_BASELINE_MAX_DECAY     100U
-#define RVB_BASELINE_MAX_GAIN      200U
+#define RVB_BASELINE_MAX_GAIN      REVERB_MAX_GAIN
 
 static const uint16_t s_early_taps[6] = {31U, 79U, 149U, 211U, 331U, 421U};
 static const float s_early_gains[6] = {0.21f, 0.17f, 0.13f, 0.10f, 0.07f, 0.05f};
 
-static const float s_diff_gains[RVB_NUM_DIFF] = {0.70f, 0.66f, 0.62f, 0.58f};
-static const uint16_t s_diff_lens[RVB_NUM_DIFF] = {
+static float s_diff_gains[RVB_MAX_DIFF] = {
+    (float)REVERB_DEFAULT_DIFF_GAIN0 * 0.001f,
+    (float)REVERB_DEFAULT_DIFF_GAIN1 * 0.001f,
+    (float)REVERB_DEFAULT_DIFF_GAIN2 * 0.001f,
+    (float)REVERB_DEFAULT_DIFF_GAIN3 * 0.001f,
+    (float)REVERB_DEFAULT_DIFF_GAIN4 * 0.001f,
+    (float)REVERB_DEFAULT_DIFF_GAIN5 * 0.001f,
+    (float)REVERB_DEFAULT_DIFF_GAIN6 * 0.001f,
+    (float)REVERB_DEFAULT_DIFF_GAIN7 * 0.001f,
+};
+static const uint16_t s_diff_lens[RVB_MAX_DIFF] = {
     RVB_DIFF0_LEN,
     RVB_DIFF1_LEN,
     RVB_DIFF2_LEN,
     RVB_DIFF3_LEN,
+    RVB_DIFF4_LEN,
+    RVB_DIFF5_LEN,
+    RVB_DIFF6_LEN,
+    RVB_DIFF7_LEN,
 };
 
 static const uint16_t s_tank_lens[RVB_NUM_TANK] = {
@@ -81,7 +108,12 @@ static int16_t s_diff0[RVB_DIFF0_LEN];
 static int16_t s_diff1[RVB_DIFF1_LEN];
 static int16_t s_diff2[RVB_DIFF2_LEN];
 static int16_t s_diff3[RVB_DIFF3_LEN];
-static int16_t *const s_diff_bufs[RVB_NUM_DIFF] = {s_diff0, s_diff1, s_diff2, s_diff3};
+static int16_t s_diff4[RVB_DIFF4_LEN];
+static int16_t s_diff5[RVB_DIFF5_LEN];
+static int16_t s_diff6[RVB_DIFF6_LEN];
+static int16_t s_diff7[RVB_DIFF7_LEN];
+static int16_t *const s_diff_bufs[RVB_MAX_DIFF] = {s_diff0, s_diff1, s_diff2, s_diff3, s_diff4, s_diff5,
+                                                   s_diff6, s_diff7};
 
 static int16_t s_tank0[RVB_TANK0_LEN];
 static int16_t s_tank1[RVB_TANK1_LEN];
@@ -90,14 +122,16 @@ static int16_t s_tank3[RVB_TANK3_LEN];
 static int16_t *const s_tank_bufs[RVB_NUM_TANK] = {s_tank0, s_tank1, s_tank2, s_tank3};
 
 static int16_t s_wash_buf[RVB_WASH_BUF_LEN];
+static int16_t s_lite_buf[RVB_LITE_BUF_LEN];
 
 static uint16_t s_predelay_len = RVB_PRE_MAX;
 static uint16_t s_predelay_idx = 0U;
 static uint16_t s_early_idx = 0U;
-static uint16_t s_diff_idx[RVB_NUM_DIFF];
+static uint16_t s_diff_idx[RVB_MAX_DIFF];
 static uint16_t s_tank_idx[RVB_NUM_TANK];
 static uint16_t s_wash_wr = 0U;
 static uint8_t s_wash_phase = 0U;
+static uint16_t s_lite_wr = 0U;
 
 static float s_tank_lp[RVB_NUM_TANK];
 static float s_tank_hp_x[RVB_NUM_TANK];
@@ -112,6 +146,7 @@ static float s_out_hp_x = 0.0f;
 static float s_out_hp_y = 0.0f;
 static float s_tone_lp = 0.0f;
 static float s_wash_acc = 0.0f;
+static float s_lite_lp = 0.0f;
 
 static uint16_t s_wet_pct = REVERB_DEFAULT_WET;
 static uint16_t s_decay_pct = REVERB_DEFAULT_DECAY;
@@ -215,6 +250,11 @@ static uint16_t clamp_safety(int32_t v) {
 
 static uint8_t fx_enabled(uint32_t fx_flag) {
   return ((s_fx_mask & fx_flag) != 0U) ? 1U : 0U;
+}
+
+static uint8_t fx_is_early_diff_only(void) {
+  const uint32_t required = REVERB_FX_EARLY | REVERB_FX_DIFFUSER;
+  return ((s_fx_mask & REVERB_FX_ALL_MASK) == required) ? 1U : 0U;
 }
 
 static int16_t sat16_from_float(float x) {
@@ -372,6 +412,55 @@ static float washout_process(float in) {
   return y;
 }
 
+static float lite_cluster_process(float excite, float early) {
+  uint32_t sr;
+  float sr_scale;
+  uint32_t d0;
+  uint32_t d1;
+  uint16_t r0;
+  uint16_t r1;
+  float y;
+
+  sr = s_sample_rate_hz;
+  if (sr < 8000U) {
+    sr = 48000U;
+  }
+  sr_scale = (float)sr / 48000.0f;
+
+  d0 = (uint32_t)((float)RVB_LITE_TAP0 * sr_scale);
+  d1 = (uint32_t)((float)RVB_LITE_TAP1 * sr_scale);
+
+  if (d0 < 1U) {
+    d0 = 1U;
+  }
+  if (d1 < 1U) {
+    d1 = 1U;
+  }
+  if (d0 >= RVB_LITE_BUF_LEN) {
+    d0 = RVB_LITE_BUF_LEN - 1U;
+  }
+  if (d1 >= RVB_LITE_BUF_LEN) {
+    d1 = RVB_LITE_BUF_LEN - 1U;
+  }
+
+  s_lite_buf[s_lite_wr] = sat16_from_float(excite);
+  s_lite_wr++;
+  if (s_lite_wr >= RVB_LITE_BUF_LEN) {
+    s_lite_wr = 0U;
+  }
+
+  r0 = (uint16_t)((s_lite_wr + RVB_LITE_BUF_LEN - (uint16_t)d0) % RVB_LITE_BUF_LEN);
+  r1 = (uint16_t)((s_lite_wr + RVB_LITE_BUF_LEN - (uint16_t)d1) % RVB_LITE_BUF_LEN);
+
+  y = (0.72f * excite) + (0.22f * early);
+  y += 0.19f * q15_to_float(s_lite_buf[r0]);
+  y += 0.08f * q15_to_float(s_lite_buf[r1]);
+
+  s_lite_lp += RVB_LITE_LP_A * (y - s_lite_lp);
+  s_lite_lp = zap_denorm(s_lite_lp);
+  return (0.84f * y) + (0.16f * s_lite_lp);
+}
+
 static void slew(float *cur, float tgt, float amount) {
   if (!cur) {
     return;
@@ -439,11 +528,16 @@ void Reverb_Reset(void) {
   (void)memset(s_diff1, 0, sizeof(s_diff1));
   (void)memset(s_diff2, 0, sizeof(s_diff2));
   (void)memset(s_diff3, 0, sizeof(s_diff3));
+  (void)memset(s_diff4, 0, sizeof(s_diff4));
+  (void)memset(s_diff5, 0, sizeof(s_diff5));
+  (void)memset(s_diff6, 0, sizeof(s_diff6));
+  (void)memset(s_diff7, 0, sizeof(s_diff7));
   (void)memset(s_tank0, 0, sizeof(s_tank0));
   (void)memset(s_tank1, 0, sizeof(s_tank1));
   (void)memset(s_tank2, 0, sizeof(s_tank2));
   (void)memset(s_tank3, 0, sizeof(s_tank3));
   (void)memset(s_wash_buf, 0, sizeof(s_wash_buf));
+  (void)memset(s_lite_buf, 0, sizeof(s_lite_buf));
   (void)memset(s_diff_idx, 0, sizeof(s_diff_idx));
   (void)memset(s_tank_idx, 0, sizeof(s_tank_idx));
   (void)memset(s_tank_lp, 0, sizeof(s_tank_lp));
@@ -454,12 +548,14 @@ void Reverb_Reset(void) {
   s_early_idx = 0U;
   s_wash_wr = 0U;
   s_wash_phase = 0U;
+  s_lite_wr = 0U;
   s_in_hp_x = 0.0f;
   s_in_hp_y = 0.0f;
   s_out_hp_x = 0.0f;
   s_out_hp_y = 0.0f;
   s_tone_lp = 0.0f;
   s_wash_acc = 0.0f;
+  s_lite_lp = 0.0f;
   s_stats.sat_count = 0U;
 
   s_lfo_phase[0] = 0x12345678U;
@@ -611,6 +707,44 @@ void Reverb_SetSafety(uint16_t safety) {
 
 uint16_t Reverb_GetSafety(void) { return s_safety; }
 
+void Reverb_SetDiffGain(uint8_t stage, uint16_t gain) {
+  float g;
+  if (stage >= (uint8_t)RVB_NUM_DIFF) {
+    return;
+  }
+  if (gain > REVERB_MAX_DIFF_GAIN) {
+    gain = REVERB_MAX_DIFF_GAIN;
+  }
+  g = (float)gain * 0.001f;
+  if (g < 0.0f) {
+    g = 0.0f;
+  } else if (g > 1.0f) {
+    g = 1.0f;
+  }
+  s_diff_gains[stage] = g;
+}
+
+void Reverb_GetDiffGains(uint16_t gains[REVERB_NUM_DIFF_STAGES]) {
+  uint32_t i;
+  if (!gains) {
+    return;
+  }
+  for (i = 0U; i < REVERB_NUM_DIFF_STAGES; i++) {
+    float g = s_diff_gains[i];
+    uint32_t v;
+    if (g < 0.0f) {
+      g = 0.0f;
+    } else if (g > 1.0f) {
+      g = 1.0f;
+    }
+    v = (uint32_t)(g * 1000.0f + 0.5f);
+    if (v > (uint32_t)REVERB_MAX_DIFF_GAIN) {
+      v = (uint32_t)REVERB_MAX_DIFF_GAIN;
+    }
+    gains[i] = (uint16_t)v;
+  }
+}
+
 int16_t Reverb_ProcessSample(int16_t in_sample) {
   float dry;
   float x;
@@ -681,46 +815,50 @@ int16_t Reverb_ProcessSample(int16_t in_sample) {
     }
   }
 
-  {
-    uint32_t i;
-    for (i = 0U; i < RVB_NUM_TANK; i++) {
-      y[i] = tank_read_modulated(i);
-      sum += y[i];
-    }
-  }
-
-  {
-    const float hh_gain = 2.0f / (float)RVB_NUM_TANK;
-    uint32_t i;
-    for (i = 0U; i < RVB_NUM_TANK; i++) {
-      float mix = (hh_gain * sum) - y[i];
-      float lp = s_tank_lp[i] + (s_damp_cur * (mix - s_tank_lp[i]));
-      float hp;
-      float fb = 0.0f;
-      float in_tank;
-
-      s_tank_lp[i] = lp;
-      hp = lp - s_tank_hp_x[i] + (RVB_DCBLOCK_A * s_tank_hp_y[i]);
-      s_tank_hp_x[i] = lp;
-      s_tank_hp_y[i] = hp;
-
-      if (fx_enabled(REVERB_FX_FEEDBACK) != 0U) {
-        float fb_gain = s_fb_cur * s_tail_cur;
-        if (fb_gain > 0.992f) {
-          fb_gain = 0.992f;
-        }
-        fb = hp * fb_gain;
+  if (fx_is_early_diff_only() != 0U) {
+    wet_sig = lite_cluster_process(excite, early);
+  } else {
+    {
+      uint32_t i;
+      for (i = 0U; i < RVB_NUM_TANK; i++) {
+        y[i] = tank_read_modulated(i);
+        sum += y[i];
       }
-
-      in_tank = (((i & 1U) == 0U) ? excite : -excite) + (0.14f * early) + fb;
-      in_tank *= 0.82f;
-      in_tank = zap_denorm(in_tank);
-      tank_write(i, in_tank);
     }
-  }
 
-  wet_sig = (0.38f * y[0]) - (0.30f * y[1]) + (0.24f * y[2]) - (0.20f * y[3]);
-  wet_sig += 0.20f * early;
+    {
+      const float hh_gain = 2.0f / (float)RVB_NUM_TANK;
+      uint32_t i;
+      for (i = 0U; i < RVB_NUM_TANK; i++) {
+        float mix = (hh_gain * sum) - y[i];
+        float lp = s_tank_lp[i] + (s_damp_cur * (mix - s_tank_lp[i]));
+        float hp;
+        float fb = 0.0f;
+        float in_tank;
+
+        s_tank_lp[i] = lp;
+        hp = lp - s_tank_hp_x[i] + (RVB_DCBLOCK_A * s_tank_hp_y[i]);
+        s_tank_hp_x[i] = lp;
+        s_tank_hp_y[i] = hp;
+
+        if (fx_enabled(REVERB_FX_FEEDBACK) != 0U) {
+          float fb_gain = s_fb_cur * s_tail_cur;
+          if (fb_gain > 0.992f) {
+            fb_gain = 0.992f;
+          }
+          fb = hp * fb_gain;
+        }
+
+        in_tank = (((i & 1U) == 0U) ? excite : -excite) + (0.14f * early) + fb;
+        in_tank *= 0.82f;
+        in_tank = zap_denorm(in_tank);
+        tank_write(i, in_tank);
+      }
+    }
+
+    wet_sig = (0.38f * y[0]) - (0.30f * y[1]) + (0.24f * y[2]) - (0.20f * y[3]);
+    wet_sig += 0.20f * early;
+  }
 
   if (fx_enabled(REVERB_FX_TONE) != 0U) {
     s_tone_lp += RVB_TONE_LP_A * (wet_sig - s_tone_lp);

@@ -77,6 +77,28 @@ volatile uint32_t g_reverb_fx_mask_applied = REVERB_FX_DEFAULT_MASK;
 volatile uint32_t g_reverb_ctrl_seq = 0;
 volatile uint32_t g_reverb_ctrl_ack = 0;
 volatile uint32_t g_reverb_sat_count = 0;
+volatile uint8_t g_reverb_key_gate_target = 0U;
+volatile uint8_t g_reverb_key_gate_applied = 0U;
+volatile uint16_t g_reverb_diff_gain_target[REVERB_NUM_DIFF_STAGES] = {
+    REVERB_DEFAULT_DIFF_GAIN0,
+    REVERB_DEFAULT_DIFF_GAIN1,
+    REVERB_DEFAULT_DIFF_GAIN2,
+    REVERB_DEFAULT_DIFF_GAIN3,
+    REVERB_DEFAULT_DIFF_GAIN4,
+    REVERB_DEFAULT_DIFF_GAIN5,
+    REVERB_DEFAULT_DIFF_GAIN6,
+    REVERB_DEFAULT_DIFF_GAIN7,
+};
+volatile uint16_t g_reverb_diff_gain_applied[REVERB_NUM_DIFF_STAGES] = {
+    REVERB_DEFAULT_DIFF_GAIN0,
+    REVERB_DEFAULT_DIFF_GAIN1,
+    REVERB_DEFAULT_DIFF_GAIN2,
+    REVERB_DEFAULT_DIFF_GAIN3,
+    REVERB_DEFAULT_DIFF_GAIN4,
+    REVERB_DEFAULT_DIFF_GAIN5,
+    REVERB_DEFAULT_DIFF_GAIN6,
+    REVERB_DEFAULT_DIFF_GAIN7,
+};
 
 volatile uint32_t g_usb_audio_last_packet_ms = 0;
 volatile uint32_t g_usb_audio_last_signal_ms = 0;
@@ -228,6 +250,10 @@ static void ProcessReverbControl(void) {
     return;
   }
 
+  if (g_reverb_key_gate_target > 1U) {
+    g_reverb_key_gate_target = 1U;
+  }
+
   uint16_t wet = g_reverb_wet_target;
   uint16_t decay = g_reverb_decay_target;
   uint16_t gain = g_reverb_gain_target;
@@ -235,6 +261,7 @@ static void ProcessReverbControl(void) {
   uint16_t killdry = g_reverb_killdry_target;
   uint16_t safety = g_reverb_safety_target;
   uint32_t fx_mask = g_reverb_fx_mask_target;
+  uint32_t i;
   if (wet > REVERB_MAX_WET) wet = REVERB_MAX_WET;
   if (decay > REVERB_MAX_DECAY) decay = REVERB_MAX_DECAY;
   if (gain < REVERB_MIN_GAIN) gain = REVERB_MIN_GAIN;
@@ -247,6 +274,14 @@ static void ProcessReverbControl(void) {
   Reverb_SetParams(wet, decay, gain, tail, killdry);
   Reverb_SetSafety(safety);
   Reverb_SetFxMask(fx_mask);
+  for (i = 0U; i < REVERB_NUM_DIFF_STAGES; i++) {
+    uint16_t dg = g_reverb_diff_gain_target[i];
+    if (dg > REVERB_MAX_DIFF_GAIN) {
+      dg = REVERB_MAX_DIFF_GAIN;
+    }
+    Reverb_SetDiffGain((uint8_t)i, dg);
+    g_reverb_diff_gain_applied[i] = dg;
+  }
   g_reverb_wet_applied = wet;
   g_reverb_decay_applied = decay;
   g_reverb_gain_applied = gain;
@@ -254,6 +289,7 @@ static void ProcessReverbControl(void) {
   g_reverb_killdry_applied = killdry;
   g_reverb_safety_applied = safety;
   g_reverb_fx_mask_applied = fx_mask;
+  g_reverb_key_gate_applied = g_reverb_key_gate_target;
   __DMB();
   g_reverb_ctrl_ack = seq;
 }
@@ -422,7 +458,9 @@ static void FillI2sBuffer(int16_t *dst, uint32_t halfwords) {
     if (reverb_idle_silence) {
       s = 0;
     } else {
-      s = Reverb_ProcessSample(s);
+      if (g_reverb_key_gate_applied != 0U) {
+        s = Reverb_ProcessSample(s);
+      }
     }
     if (s_muted) {
       s = 0;
@@ -537,6 +575,24 @@ static int8_t AUDIO_Init(uint32_t AudioFreq, uint32_t Volume, uint32_t options) 
   g_reverb_ctrl_seq = 0U;
   g_reverb_ctrl_ack = 0U;
   g_reverb_sat_count = 0U;
+  g_reverb_key_gate_target = 0U;
+  g_reverb_key_gate_applied = 0U;
+  g_reverb_diff_gain_target[0] = REVERB_DEFAULT_DIFF_GAIN0;
+  g_reverb_diff_gain_target[1] = REVERB_DEFAULT_DIFF_GAIN1;
+  g_reverb_diff_gain_target[2] = REVERB_DEFAULT_DIFF_GAIN2;
+  g_reverb_diff_gain_target[3] = REVERB_DEFAULT_DIFF_GAIN3;
+  g_reverb_diff_gain_target[4] = REVERB_DEFAULT_DIFF_GAIN4;
+  g_reverb_diff_gain_target[5] = REVERB_DEFAULT_DIFF_GAIN5;
+  g_reverb_diff_gain_target[6] = REVERB_DEFAULT_DIFF_GAIN6;
+  g_reverb_diff_gain_target[7] = REVERB_DEFAULT_DIFF_GAIN7;
+  g_reverb_diff_gain_applied[0] = REVERB_DEFAULT_DIFF_GAIN0;
+  g_reverb_diff_gain_applied[1] = REVERB_DEFAULT_DIFF_GAIN1;
+  g_reverb_diff_gain_applied[2] = REVERB_DEFAULT_DIFF_GAIN2;
+  g_reverb_diff_gain_applied[3] = REVERB_DEFAULT_DIFF_GAIN3;
+  g_reverb_diff_gain_applied[4] = REVERB_DEFAULT_DIFF_GAIN4;
+  g_reverb_diff_gain_applied[5] = REVERB_DEFAULT_DIFF_GAIN5;
+  g_reverb_diff_gain_applied[6] = REVERB_DEFAULT_DIFF_GAIN6;
+  g_reverb_diff_gain_applied[7] = REVERB_DEFAULT_DIFF_GAIN7;
 
   Reverb_Init(AudioFreq, g_reverb_wet_target, g_reverb_decay_target, g_reverb_gain_target,
               g_reverb_tail_target, g_reverb_killdry_target);

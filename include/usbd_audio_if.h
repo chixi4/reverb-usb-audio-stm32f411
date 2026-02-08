@@ -6,6 +6,7 @@ extern "C" {
 #endif
 
 #include "usbd_audio.h"
+#include "reverb_fx.h"
 
 extern USBD_AUDIO_ItfTypeDef USBD_AUDIO_fops_FS;
 
@@ -49,6 +50,10 @@ extern volatile uint32_t g_reverb_fx_mask_applied;
 extern volatile uint32_t g_reverb_ctrl_seq;
 extern volatile uint32_t g_reverb_ctrl_ack;
 extern volatile uint32_t g_reverb_sat_count;
+extern volatile uint8_t g_reverb_key_gate_target;
+extern volatile uint8_t g_reverb_key_gate_applied;
+extern volatile uint16_t g_reverb_diff_gain_target[REVERB_NUM_DIFF_STAGES];
+extern volatile uint16_t g_reverb_diff_gain_applied[REVERB_NUM_DIFF_STAGES];
 
 /* USB Audio feedback value in 10.14 format (unused in adaptive mode). */
 void USBD_AUDIOIF_GetFeedback(uint8_t out3[3]);

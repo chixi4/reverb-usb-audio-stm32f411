@@ -33,6 +33,38 @@ extern "C" {
 #define REVERB_DEFAULT_SAFETY 0U
 #endif
 
+#ifndef REVERB_DEFAULT_DIFF_GAIN0
+#define REVERB_DEFAULT_DIFF_GAIN0 720U
+#endif
+
+#ifndef REVERB_DEFAULT_DIFF_GAIN1
+#define REVERB_DEFAULT_DIFF_GAIN1 670U
+#endif
+
+#ifndef REVERB_DEFAULT_DIFF_GAIN2
+#define REVERB_DEFAULT_DIFF_GAIN2 620U
+#endif
+
+#ifndef REVERB_DEFAULT_DIFF_GAIN3
+#define REVERB_DEFAULT_DIFF_GAIN3 560U
+#endif
+
+#ifndef REVERB_DEFAULT_DIFF_GAIN4
+#define REVERB_DEFAULT_DIFF_GAIN4 500U
+#endif
+
+#ifndef REVERB_DEFAULT_DIFF_GAIN5
+#define REVERB_DEFAULT_DIFF_GAIN5 430U
+#endif
+
+#ifndef REVERB_DEFAULT_DIFF_GAIN6
+#define REVERB_DEFAULT_DIFF_GAIN6 360U
+#endif
+
+#ifndef REVERB_DEFAULT_DIFF_GAIN7
+#define REVERB_DEFAULT_DIFF_GAIN7 300U
+#endif
+
 #define REVERB_MAX_WET       1200U
 #define REVERB_MAX_DECAY     1200U
 #define REVERB_MAX_TAIL      1200U
@@ -40,6 +72,8 @@ extern "C" {
 #define REVERB_MAX_GAIN      400U
 #define REVERB_MAX_KILLDRY   1U
 #define REVERB_MAX_SAFETY    1U
+#define REVERB_NUM_DIFF_STAGES 8U
+#define REVERB_MAX_DIFF_GAIN 1000U
 
 #define REVERB_FX_INPUT_DC      (1UL << 0)
 #define REVERB_FX_PREDELAY      (1UL << 1)
@@ -84,6 +118,8 @@ void Reverb_SetFxMask(uint32_t fx_mask);
 uint32_t Reverb_GetFxMask(void);
 void Reverb_SetSafety(uint16_t safety);
 uint16_t Reverb_GetSafety(void);
+void Reverb_SetDiffGain(uint8_t stage, uint16_t gain);
+void Reverb_GetDiffGains(uint16_t gains[REVERB_NUM_DIFF_STAGES]);
 
 int16_t Reverb_ProcessSample(int16_t in_sample);
 
