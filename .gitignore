@@ -1,2 +1,12 @@
 .pio
 nul
+
+# Generated logs and offline analysis artifacts
+logs/
+
+# Python cache artifacts
+**/__pycache__/
+*.pyc
+
+# Native test/build artifacts
+tools/.native/
