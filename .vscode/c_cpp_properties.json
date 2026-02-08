@@ -187,7 +187,7 @@
                 ]
             },
             "defines": [
-                "PLATFORMIO=60118",
+                "PLATFORMIO=60119",
                 "STM32F4",
                 "STM32F411xE",
                 "STM32F4xx",
@@ -200,6 +200,8 @@
             ],
             "compilerPath": "C:/Users/lenovo/.platformio/packages/toolchain-gccarmnoneeabi/bin/arm-none-eabi-gcc.exe",
             "compilerArgs": [
+                "-mfpu=fpv4-sp-d16",
+                "-mfloat-abi=hard",
                 "-mfpu=fpv4-sp-d16",
                 "-mfloat-abi=hard",
                 "-mthumb",

@@ -91,7 +91,7 @@ int main(void) {
       last_oled_usb = usb;
       last_oled_fill = fill;
 
-      char line[24];
+      char line[32];
       SSD1306_Fill(&s_oled, 0U);
 
       (void)snprintf(line, sizeof(line), "UR%lu OV%lu",
@@ -121,15 +121,17 @@ int main(void) {
       (void)snprintf(line, sizeof(line), "PKT age %lums", (unsigned long)age);
       SSD1306_DrawString(&s_oled, 0, 32, line);
 
-      uint8_t wet = 0U;
-      uint8_t decay = 0U;
-      uint8_t gain = 0U;
-      Reverb_GetParams(&wet, &decay, &gain);
+      uint16_t wet = 0U;
+      uint16_t decay = 0U;
+      uint16_t gain = 0U;
+      uint16_t tail = 0U;
+      uint16_t killdry = 0U;
+      Reverb_GetParams(&wet, &decay, &gain, &tail, &killdry);
       ReverbStats rstats;
       Reverb_GetStats(&rstats);
-      (void)snprintf(line, sizeof(line), "REV W%u D%u G%u", wet, decay, gain);
+      (void)snprintf(line, sizeof(line), "REV W%u D%u T%u K%u", wet, decay, tail, killdry);
       SSD1306_DrawString(&s_oled, 0, 40, line);
-      (void)snprintf(line, sizeof(line), "SAT %lu", 
+      (void)snprintf(line, sizeof(line), "G%u SAT %lu", gain,
                      (unsigned long)(rstats.sat_count % 10000UL));
       SSD1306_DrawString(&s_oled, 0, 48, line);
 

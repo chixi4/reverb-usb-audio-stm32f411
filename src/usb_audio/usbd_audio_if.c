@@ -19,9 +19,16 @@
 #define RING_MS 400U
 #define RING_SAMPLES ((USBD_AUDIO_FREQ / 1000U) * RING_MS)
 #define RING_TARGET_SAMPLES (RING_SAMPLES / 4U)
+#define REVERB_IDLE_RESET_MS 3000U
 
-#define RS_ERR_I_MAX 800000
-#define RS_PPM_MAX 3000
+#define RS_ERR_I_MAX 2000000
+#define RS_PPM_MAX 30000
+
+#define RS_P_GAIN_PPM 10000LL
+#define RS_I_GAIN_PPM 40LL
+
+#define UNDERRUN_FADE_NUM 32720
+#define UNDERRUN_FADE_DEN 32768
 #ifndef AUDIO_ENABLE_BKPT
 #define AUDIO_ENABLE_BKPT 0U
 #endif
@@ -36,6 +43,7 @@ static int16_t last_sample = 0;
 static volatile uint8_t s_i2s_started = 0;
 static volatile uint8_t s_playing = 0;
 static volatile uint8_t s_muted = 0;
+static volatile uint8_t s_reverb_idle_reset_done = 0;
 
 volatile uint32_t g_underruns = 0;
 volatile uint32_t g_overruns = 0;
@@ -52,12 +60,20 @@ volatile uint32_t g_dbg_usb_samples_in = 0;
 volatile uint32_t g_dbg_i2s_samples_out = 0;
 volatile uint32_t g_dbg_fill_cycles_last = 0;
 volatile uint32_t g_dbg_fill_cycles_max = 0;
-volatile uint8_t g_reverb_wet_target = REVERB_DEFAULT_WET;
-volatile uint8_t g_reverb_decay_target = REVERB_DEFAULT_DECAY;
-volatile uint8_t g_reverb_gain_target = REVERB_DEFAULT_GAIN;
-volatile uint8_t g_reverb_wet_applied = REVERB_DEFAULT_WET;
-volatile uint8_t g_reverb_decay_applied = REVERB_DEFAULT_DECAY;
-volatile uint8_t g_reverb_gain_applied = REVERB_DEFAULT_GAIN;
+volatile uint16_t g_reverb_wet_target = REVERB_DEFAULT_WET;
+volatile uint16_t g_reverb_decay_target = REVERB_DEFAULT_DECAY;
+volatile uint16_t g_reverb_gain_target = REVERB_DEFAULT_GAIN;
+volatile uint16_t g_reverb_tail_target = REVERB_DEFAULT_TAIL;
+volatile uint16_t g_reverb_killdry_target = REVERB_DEFAULT_KILLDRY;
+volatile uint16_t g_reverb_safety_target = REVERB_DEFAULT_SAFETY;
+volatile uint32_t g_reverb_fx_mask_target = REVERB_FX_DEFAULT_MASK;
+volatile uint16_t g_reverb_wet_applied = REVERB_DEFAULT_WET;
+volatile uint16_t g_reverb_decay_applied = REVERB_DEFAULT_DECAY;
+volatile uint16_t g_reverb_gain_applied = REVERB_DEFAULT_GAIN;
+volatile uint16_t g_reverb_tail_applied = REVERB_DEFAULT_TAIL;
+volatile uint16_t g_reverb_killdry_applied = REVERB_DEFAULT_KILLDRY;
+volatile uint16_t g_reverb_safety_applied = REVERB_DEFAULT_SAFETY;
+volatile uint32_t g_reverb_fx_mask_applied = REVERB_FX_DEFAULT_MASK;
 volatile uint32_t g_reverb_ctrl_seq = 0;
 volatile uint32_t g_reverb_ctrl_ack = 0;
 volatile uint32_t g_reverb_sat_count = 0;
@@ -212,18 +228,32 @@ static void ProcessReverbControl(void) {
     return;
   }
 
-  uint8_t wet = g_reverb_wet_target;
-  uint8_t decay = g_reverb_decay_target;
-  uint8_t gain = g_reverb_gain_target;
-  if (wet > 100U) wet = 100U;
-  if (decay > 100U) decay = 100U;
-  if (gain < 40U) gain = 40U;
-  if (gain > 200U) gain = 200U;
+  uint16_t wet = g_reverb_wet_target;
+  uint16_t decay = g_reverb_decay_target;
+  uint16_t gain = g_reverb_gain_target;
+  uint16_t tail = g_reverb_tail_target;
+  uint16_t killdry = g_reverb_killdry_target;
+  uint16_t safety = g_reverb_safety_target;
+  uint32_t fx_mask = g_reverb_fx_mask_target;
+  if (wet > REVERB_MAX_WET) wet = REVERB_MAX_WET;
+  if (decay > REVERB_MAX_DECAY) decay = REVERB_MAX_DECAY;
+  if (gain < REVERB_MIN_GAIN) gain = REVERB_MIN_GAIN;
+  if (gain > REVERB_MAX_GAIN) gain = REVERB_MAX_GAIN;
+  if (tail > REVERB_MAX_TAIL) tail = REVERB_MAX_TAIL;
+  if (killdry > REVERB_MAX_KILLDRY) killdry = REVERB_MAX_KILLDRY;
+  if (safety > REVERB_MAX_SAFETY) safety = REVERB_MAX_SAFETY;
+  fx_mask &= REVERB_FX_ALL_MASK;
 
-  Reverb_SetParams(wet, decay, gain);
+  Reverb_SetParams(wet, decay, gain, tail, killdry);
+  Reverb_SetSafety(safety);
+  Reverb_SetFxMask(fx_mask);
   g_reverb_wet_applied = wet;
   g_reverb_decay_applied = decay;
   g_reverb_gain_applied = gain;
+  g_reverb_tail_applied = tail;
+  g_reverb_killdry_applied = killdry;
+  g_reverb_safety_applied = safety;
+  g_reverb_fx_mask_applied = fx_mask;
   __DMB();
   g_reverb_ctrl_ack = seq;
 }
@@ -245,7 +275,8 @@ static int16_t resampler_next(uint32_t *r, uint32_t w, uint32_t *level) {
       g_dbg_event_flags |= (1U << 0);
       DebugBreakOnce(1U);
     }
-    int16_t faded = last_sample / 2;
+    int16_t faded =
+        (int16_t)(((int32_t)last_sample * (int32_t)UNDERRUN_FADE_NUM) / (int32_t)UNDERRUN_FADE_DEN);
     last_sample = faded;
     return faded;
   }
@@ -259,7 +290,8 @@ static int16_t resampler_next(uint32_t *r, uint32_t w, uint32_t *level) {
       g_dbg_event_flags |= (1U << 0);
       DebugBreakOnce(1U);
     }
-    int16_t faded = last_sample / 2;
+    int16_t faded =
+        (int16_t)(((int32_t)last_sample * (int32_t)UNDERRUN_FADE_NUM) / (int32_t)UNDERRUN_FADE_DEN);
     last_sample = faded;
     return faded;
   }
@@ -300,6 +332,7 @@ static void FillI2sBuffer(int16_t *dst, uint32_t halfwords) {
   __DMB();
 
   uint32_t level_u = ring_level_from(w, r);
+  uint32_t level_min_local = level_u;
 
   if (level_u < g_dbg_level_min) g_dbg_level_min = level_u;
   if (level_u > g_dbg_level_max) g_dbg_level_max = level_u;
@@ -310,6 +343,21 @@ static void FillI2sBuffer(int16_t *dst, uint32_t halfwords) {
     s_playing = 0;
     s_rs_err_i = 0;
     s_rs_step_q16 = 65536;
+  }
+
+  uint8_t reverb_idle_silence = 0U;
+  uint32_t last_sig = g_usb_audio_last_signal_ms;
+  if ((last_sig != 0U) && ((now - last_sig) > REVERB_IDLE_RESET_MS) &&
+      (level_u < (USBD_AUDIO_FREQ / 100U))) {
+    reverb_idle_silence = 1U;
+  }
+  if (reverb_idle_silence) {
+    if (s_reverb_idle_reset_done == 0U) {
+      Reverb_Reset();
+      s_reverb_idle_reset_done = 1U;
+    }
+  } else {
+    s_reverb_idle_reset_done = 0U;
   }
 
   const int32_t target = (int32_t)RING_TARGET_SAMPLES;
@@ -328,8 +376,8 @@ static void FillI2sBuffer(int16_t *dst, uint32_t halfwords) {
     if (s_rs_err_i < -RS_ERR_I_MAX) s_rs_err_i = -RS_ERR_I_MAX;
   }
 
-  int64_t p_term = ((int64_t)err * 6000LL) / (int64_t)target;
-  int64_t i_term = ((int64_t)s_rs_err_i * 20LL) / (int64_t)target;
+  int64_t p_term = ((int64_t)err * RS_P_GAIN_PPM) / (int64_t)target;
+  int64_t i_term = ((int64_t)s_rs_err_i * RS_I_GAIN_PPM) / (int64_t)target;
   int64_t adj_ppm_raw64 = p_term + i_term;
   int32_t adj_ppm_raw;
   if (adj_ppm_raw64 > 2147483647LL) {
@@ -371,11 +419,15 @@ static void FillI2sBuffer(int16_t *dst, uint32_t halfwords) {
     }
 
     int16_t s = resampler_next(&r, w, &level_u);
-    s = Reverb_ProcessSample(s);
+    if (reverb_idle_silence) {
+      s = 0;
+    } else {
+      s = Reverb_ProcessSample(s);
+    }
     if (s_muted) {
       s = 0;
     }
-    if (level_u < g_dbg_level_min) g_dbg_level_min = level_u;
+    if (level_u < level_min_local) level_min_local = level_u;
     dst[i * 2U + 0U] = s;
     dst[i * 2U + 1U] = s;
     last_sample = s;
@@ -394,6 +446,7 @@ static void FillI2sBuffer(int16_t *dst, uint32_t halfwords) {
   uint32_t w_final = ring_w;
   __DMB();
   g_usb_audio_ring_level_hw = ring_level_from(w_final, r);
+  if (level_min_local < g_dbg_level_min) g_dbg_level_min = level_min_local;
 
   uint32_t cyc1 = DWT->CYCCNT;
   uint32_t dt = cyc1 - cyc0;
@@ -466,17 +519,29 @@ static int8_t AUDIO_Init(uint32_t AudioFreq, uint32_t Volume, uint32_t options) 
   g_dbg_fill_cycles_last = 0;
   g_dbg_fill_cycles_max = 0;
   s_muted = 0;
+  s_reverb_idle_reset_done = 0;
   g_reverb_wet_target = REVERB_DEFAULT_WET;
   g_reverb_decay_target = REVERB_DEFAULT_DECAY;
   g_reverb_gain_target = REVERB_DEFAULT_GAIN;
+  g_reverb_tail_target = REVERB_DEFAULT_TAIL;
+  g_reverb_killdry_target = REVERB_DEFAULT_KILLDRY;
+  g_reverb_safety_target = REVERB_DEFAULT_SAFETY;
+  g_reverb_fx_mask_target = REVERB_FX_DEFAULT_MASK;
   g_reverb_wet_applied = REVERB_DEFAULT_WET;
   g_reverb_decay_applied = REVERB_DEFAULT_DECAY;
   g_reverb_gain_applied = REVERB_DEFAULT_GAIN;
+  g_reverb_tail_applied = REVERB_DEFAULT_TAIL;
+  g_reverb_killdry_applied = REVERB_DEFAULT_KILLDRY;
+  g_reverb_safety_applied = REVERB_DEFAULT_SAFETY;
+  g_reverb_fx_mask_applied = REVERB_FX_DEFAULT_MASK;
   g_reverb_ctrl_seq = 0U;
   g_reverb_ctrl_ack = 0U;
   g_reverb_sat_count = 0U;
 
-  Reverb_Init(AudioFreq, g_reverb_wet_target, g_reverb_decay_target, g_reverb_gain_target);
+  Reverb_Init(AudioFreq, g_reverb_wet_target, g_reverb_decay_target, g_reverb_gain_target,
+              g_reverb_tail_target, g_reverb_killdry_target);
+  Reverb_SetSafety(g_reverb_safety_target);
+  Reverb_SetFxMask(g_reverb_fx_mask_target);
 
   CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
   DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
@@ -570,6 +635,7 @@ static int8_t AUDIO_PeriodicTC(uint8_t *pbuf, uint32_t size, uint8_t cmd) {
   const int32_t SIGNAL_THRESHOLD = 300;
   if (peak_abs >= SIGNAL_THRESHOLD) {
     g_usb_audio_last_signal_ms = now;
+    s_reverb_idle_reset_done = 0U;
   }
 
   return 0;

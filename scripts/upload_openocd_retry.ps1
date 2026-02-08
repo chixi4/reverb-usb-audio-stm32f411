@@ -12,7 +12,7 @@ function Invoke-OpenOcd([int]$SpeedKHz) {
     "-s", $OpenOcdScriptsDir,
     "-f", "interface/cmsis-dap.cfg",
     "-f", "target/stm32f4x.cfg",
-    "-c", "adapter serial $DapSerial",
+    "-c", "cmsis_dap_serial $DapSerial",
     "-c", "adapter speed $SpeedKHz",
     "-c", "program {$FirmwarePath} 0x08000000 verify reset exit"
   )

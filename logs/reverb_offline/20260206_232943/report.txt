@@ -1,0 +1,21 @@
+Input: D:\CloudMusic\未知歌手 - Tr.07 D!s!llus!on (1).wav
+SampleRate: 44100
+AnalyzedSeconds: 8.000
+Params wet/decay/tail/gain: 1150/1100/1200/170
+
+Input: peak=12370 rms=0.081125 clip=0 sat=0 dc=-1.101591e-06 zcr=0.017758 hf_ratio=0.000000
+Stable: peak=11453 rms=0.084880 clip=0 sat=0 dc=-1.335758e-05 zcr=0.017934 hf_ratio=0.000000
+Current: peak=32767 rms=0.528424 clip=668 sat=0 dc=-3.652283e-03 zcr=0.013841 hf_ratio=0.000002
+Diff: peak=32767 rms=0.525559 clip=5904 sat=0 dc=-3.246133e-03 zcr=0.014144 hf_ratio=0.000002
+
+ProcessTime Stable(s): 3.942
+ProcessTime Current(s): 4.468
+RealtimeFactor Stable: 0.493
+RealtimeFactor Current: 0.558
+
+DryLinearityRmsErr Stable(wet=0): 0.00414508
+DryLinearityRmsErr Current(wet=0): 0.01071398
+
+OutStable: logs\reverb_offline\20260206_232943\stable_head.wav
+OutCurrent: logs\reverb_offline\20260206_232943\current_worktree.wav
+OutDiff: logs\reverb_offline\20260206_232943\diff_current_minus_stable.wav
